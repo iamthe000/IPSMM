@@ -8,12 +8,63 @@ ctx.imageSmoothingEnabled = false;
 
 var bgm = new Audio();
 bgm.loop = true;
+bgm.preload = 'none'; // 再生開始まで読み込まない
+
+let bgmNoticeTimer = null;
+function showBgmNotice(message) {
+    const notice = document.getElementById('bgmNotice');
+    if (!notice) return;
+    notice.innerText = message;
+    notice.style.display = 'block';
+    clearTimeout(bgmNoticeTimer);
+    bgmNoticeTimer = setTimeout(() => { notice.style.display = 'none'; }, 4000);
+}
+// 選択中のBGMを再生する。形式未対応（Oggが一部ブラウザで再生不可等）や
+// 再生失敗時はユーザーに通知する。
+function playBgm() {
+    const src = bgm.getAttribute('src') || '';
+    const mime = /\.(ogg|oga)$/i.test(src) ? 'audio/ogg'
+        : /\.m4a$/i.test(src) ? 'audio/mp4'
+        : /\.mp3$/i.test(src) ? 'audio/mpeg' : '';
+    if (mime && bgm.canPlayType(mime) === '') {
+        showBgmNotice('BGMを再生できませんでした（このブラウザでは形式が未対応の可能性があります）');
+        return;
+    }
+    const promise = bgm.play();
+    if (promise) {
+        promise.catch(e => {
+            // ポーズ等で中断された場合は通知しない
+            if (e && e.name === 'AbortError') return;
+            console.error("BGM play failed:", e);
+            showBgmNotice('BGMを再生できませんでした（このブラウザでは形式が未対応の可能性があります）');
+        });
+    }
+}
 
 let bgmVolume = 0.5;
 const rerollCost = 1000;
 
 var gameState = 'start';
-var frameCount = 0;
+var frameCount = 0; // 60fps換算フレーム数（実時間ベースで小数も取る）
+// --- フレームレート非依存化 ---
+// 既存の定数は全て「60fpsでの1フレームあたり」の値なので、
+// dtScale（60fps=1、120Hz=0.5）を掛けて実時間に換算する。
+let dtScale = 1;
+let lastFrameTimestamp = null;
+// frameCount が interval の倍数を跨いだフレームだけ true（旧 frameCount % interval === 0 の置換）
+function everyFrames(interval) {
+    if (!(interval > 0)) return false;
+    return Math.floor(frameCount / interval) !== Math.floor((frameCount - dtScale) / interval);
+}
+// 毎フレーム確率 p で起きる事象を実時間換算する
+function chancePerFrame(p) {
+    return Math.random() < 1 - Math.pow(1 - p, dtScale);
+}
+// 毎フレーム n 個生成するものを実時間換算した個数（端数は確率で丸める）
+function scaledCount(n) {
+    const expected = n * dtScale;
+    return Math.floor(expected) + (Math.random() < expected % 1 ? 1 : 0);
+}
 var score = 0;
 var isTutorialMode = false;
 var tutorialStep = 0;
@@ -255,12 +306,27 @@ function updateInputPosition(clientX, clientY) {
 window.addEventListener('mousemove', e => { if(gameState === 'playing') updateInputPosition(e.clientX, e.clientY); });
 window.addEventListener('touchmove', e => { e.preventDefault(); if(gameState === 'playing') updateInputPosition(e.touches[0].clientX, e.touches[0].clientY); }, {passive: false});
 
-function handleTap(clientX, clientY) {
+function handleTap(clientX, clientY, isKeyboard = false) {
     if (gameState !== 'playing') return;
-    
+
+    // タップ座標をキャンバス座標へ変換（キーボード入力時は判定なし）
+    let tapX = null, tapY = null;
+    if (!isKeyboard) {
+        const rect = canvas.getBoundingClientRect();
+        tapX = (clientX - rect.left) * (canvas.width / rect.width);
+        tapY = (clientY - rect.top) * (canvas.height / rect.height);
+    }
+
     enemies.forEach(e => {
         if (e.isBoss && e.quickTap && e.quickTap.state === 'active') {
             const qte = e.quickTap;
+            // 'TAP!' プロンプト付近をタップした場合のみ成功とする
+            if (!isKeyboard) {
+                const dx = tapX - qte.x;
+                const dy = tapY - qte.y;
+                const tapRadius = Math.max(qte.radius || 40, 40) + 10;
+                if (dx * dx + dy * dy > tapRadius * tapRadius) return;
+            }
             e.hp -= 800 * (bossDefeatedCount + 1);
             e.quickTapSuccess = true; // For tutorial
             qte.state = 'cooldown';
@@ -308,16 +374,23 @@ window.addEventListener('keydown', e => {
     }
     if (e.key === ' ' || e.code === 'Space') {
         if (gameState === 'playing') {
-            handleTap(0, 0);
+            handleTap(0, 0, true);
             e.preventDefault();
         }
     }
-    if (keys.hasOwnProperty(e.key.toLowerCase())) {
+    const arrowMap = { ArrowUp: 'w', ArrowLeft: 'a', ArrowDown: 's', ArrowRight: 'd' };
+    if (arrowMap[e.key]) {
+        keys[arrowMap[e.key]] = true;
+        e.preventDefault(); // ページスクロール防止
+    } else if (keys.hasOwnProperty(e.key.toLowerCase())) {
         keys[e.key.toLowerCase()] = true;
     }
 });
 window.addEventListener('keyup', e => {
-    if (keys.hasOwnProperty(e.key.toLowerCase())) {
+    const arrowMap = { ArrowUp: 'w', ArrowLeft: 'a', ArrowDown: 's', ArrowRight: 'd' };
+    if (arrowMap[e.key]) {
+        keys[arrowMap[e.key]] = false;
+    } else if (keys.hasOwnProperty(e.key.toLowerCase())) {
         keys[e.key.toLowerCase()] = false;
     }
 });
@@ -337,7 +410,7 @@ function startGame(tutorial = false) {
     const bgmSelect = document.getElementById('bgmSelect');
     bgm.src = bgmSelect.value;
     bgm.volume = bgmVolume;
-    bgm.play().catch(e => console.error("BGM play failed:", e));
+    playBgm();
 
     gameState = 'playing';
     loop();
@@ -351,8 +424,8 @@ function resetGame() {
     const bgmSelect = document.getElementById('bgmSelect');
     bgm.src = bgmSelect.value;
     // updateVolumeを呼び出して音量とミュート状態を正しく適用する
-    updateVolume(bgmVolume, bgm.muted); 
-    bgm.play().catch(e => console.error("BGM play failed:", e));
+    updateVolume(bgmVolume, bgm.muted);
+    playBgm();
 
     gameState = 'playing';
     loop();
@@ -423,18 +496,18 @@ function updateEnvironmentEvent() {
     }
     if (!currentEnvironment) return;
 
-    currentEnvironment.timer--;
+    currentEnvironment.timer -= dtScale;
     if (currentEnvironment.type === 'gravity') {
-        input.x += currentEnvironment.drift;
+        input.x += currentEnvironment.drift * dtScale;
     } else if (currentEnvironment.type === 'repair') {
         const dx = player.x - currentEnvironment.x;
         const dy = player.y - currentEnvironment.y;
-        if (Math.sqrt(dx * dx + dy * dy) < 28 && frameCount % 20 === 0) {
+        if (Math.sqrt(dx * dx + dy * dy) < 28 && everyFrames(20)) {
             player.hp = Math.min(player.maxHp, player.hp + 2);
             createParticles(player.x, player.y, '#0f0', 2);
         }
     } else if (currentEnvironment.type === 'meteor') {
-        if (frameCount % 14 === 0) {
+        if (everyFrames(14)) {
             meteors.push({
                 x: Math.random() * canvas.width,
                 y: -10,
@@ -447,8 +520,8 @@ function updateEnvironmentEvent() {
 
     for (let i = meteors.length - 1; i >= 0; i--) {
         const m = meteors[i];
-        m.x += m.vx;
-        m.y += m.vy;
+        m.x += m.vx * dtScale;
+        m.y += m.vy * dtScale;
         if (rectIntersect(player.x, player.y, 6, m.x, m.y, m.size, m.size)) {
             applyPlayerDamage(10);
             triggerScreenShake(6, 10);
@@ -496,9 +569,24 @@ function drawEnvironmentEvent() {
 }
 
 
-function loop() {
-    if (gameState !== 'playing') return;
+function loop(timestamp) {
+    if (gameState !== 'playing') {
+        lastFrameTimestamp = null;
+        return;
+    }
     requestAnimationFrame(loop);
+
+    // delta time（秒）。タブ復帰等の大きな跳びは 0.05 秒でクランプする
+    let dt;
+    if (typeof timestamp === 'number' && lastFrameTimestamp !== null) {
+        dt = (timestamp - lastFrameTimestamp) / 1000;
+        lastFrameTimestamp = timestamp;
+    } else {
+        dt = 1 / 60;
+        lastFrameTimestamp = typeof timestamp === 'number' ? timestamp : null;
+    }
+    dt = Math.min(Math.max(dt, 0), 0.05);
+    dtScale = dt * 60;
 
     ctx.save();
     updateScreenShake();
@@ -508,7 +596,7 @@ function loop() {
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
     if (hitStopTimer > 0) {
-        hitStopTimer--;
+        hitStopTimer -= dtScale;
     } else {
         updateGameLogic();
         updateTutorial();
@@ -522,21 +610,21 @@ function loop() {
         ctx.fillStyle = 'white';
         ctx.fillRect(-50, -50, canvas.width + 100, canvas.height + 100);
         ctx.globalCompositeOperation = 'source-over';
-        if (screenInvertTimer > 0) screenInvertTimer--;
+        if (screenInvertTimer > 0) screenInvertTimer -= dtScale;
     }
 
     ctx.restore();
     
-    frameCount++;
-    if (frameCount % 60 === 0) gameTimeDifficulty++;
+    if (Math.floor((frameCount + dtScale) / 60) !== Math.floor(frameCount / 60)) gameTimeDifficulty++;
+    frameCount += dtScale;
 }
 
 function updateGameLogic() {
     // Keyboard input
-    if (keys.w) input.y -= 5;
-    if (keys.a) input.x -= 5;
-    if (keys.s) input.y += 5;
-    if (keys.d) input.x += 5;
+    if (keys.w) input.y -= 5 * dtScale;
+    if (keys.a) input.x -= 5 * dtScale;
+    if (keys.s) input.y += 5 * dtScale;
+    if (keys.d) input.x += 5 * dtScale;
 
     // Gamepad input
     const gamepads = navigator.getGamepads();
@@ -544,10 +632,10 @@ function updateGameLogic() {
         const gamepad = gamepads[0];
         const deadzone = 0.2;
         if (Math.abs(gamepad.axes[0]) > deadzone) {
-            input.x += gamepad.axes[0] * 5;
+            input.x += gamepad.axes[0] * 5 * dtScale;
         }
         if (Math.abs(gamepad.axes[1]) > deadzone) {
-            input.y += gamepad.axes[1] * 5;
+            input.y += gamepad.axes[1] * 5 * dtScale;
         }
     }
     updateEnvironmentEvent();
@@ -556,13 +644,14 @@ function updateGameLogic() {
     input.x = Math.max(0, Math.min(canvas.width, input.x));
     input.y = Math.max(0, Math.min(canvas.height, input.y));
 
-    player.x += (input.x - player.x) * player.agility;
-    player.y += (input.y - player.y) * player.agility;
+    const agilityFactor = 1 - Math.pow(1 - player.agility, dtScale);
+    player.x += (input.x - player.x) * agilityFactor;
+    player.y += (input.y - player.y) * agilityFactor;
     player.x = Math.max(player.w, Math.min(canvas.width - player.w, player.x));
     player.y = Math.max(player.h, Math.min(canvas.height - player.h, player.y));
 
     stars.forEach(star => {
-        star.y += star.speed + (gameTimeDifficulty * 0.02);
+        star.y += (star.speed + (gameTimeDifficulty * 0.02)) * dtScale;
         if(star.y > canvas.height) { star.y = 0; star.x = Math.random() * canvas.width; }
     });
 
@@ -572,7 +661,7 @@ function updateGameLogic() {
         const hpRatio = player.hp / player.maxHp;
         effectiveFireRate = player.fireRate * (0.4 + 0.6 * hpRatio); // HP低で最大2.5倍速
     }
-    if (frameCount % Math.max(1, Math.floor(effectiveFireRate)) === 0) spawnPlayerBullets();
+    if (everyFrames(Math.max(1, Math.floor(effectiveFireRate)))) spawnPlayerBullets();
 
     // --- 反転の衝動管理 ---
     if (!isBossActive && player.hasInversionPulse) {
@@ -586,11 +675,11 @@ function updateGameLogic() {
             }
         }
     }
-    if (pulseTimer > 0) pulseTimer--;
+    if (pulseTimer > 0) pulseTimer -= dtScale;
 
     // --- ボス出現管理 ---
     if (!isBossActive) {
-        timeToNextBoss--;
+        timeToNextBoss -= dtScale;
         if (timeToNextBoss <= 180 && timeToNextBoss > 0) { // 残り3秒で警告
              document.getElementById('bossWarning').style.display = 'block';
         }
@@ -599,7 +688,7 @@ function updateGameLogic() {
         }
         // ボスがいない時だけ雑魚スポーン
         const spawnRate = Math.max(15, 60 - gameTimeDifficulty * 0.6);
-        if (frameCount % Math.floor(spawnRate) === 0) {
+        if (everyFrames(Math.floor(spawnRate))) {
             if (!isTutorialMode) spawnEnemy();
         }
     }
@@ -608,7 +697,7 @@ function updateGameLogic() {
     checkCollisions();
     updateUI();
     
-    if (player.invincibilityTimer > 0) player.invincibilityTimer--;
+    if (player.invincibilityTimer > 0) player.invincibilityTimer -= dtScale;
 
     if (player.hp <= 0) {
         gameState = 'gameover';
@@ -880,7 +969,7 @@ function drawGame() {
         ctx.moveTo(s.x1, s.y1);
         ctx.lineTo(s.x2, s.y2);
         ctx.stroke();
-        s.life -= 0.05;
+        s.life -= 0.05 * dtScale;
         if (s.life <= 0) slashes.splice(i, 1);
     }
 
@@ -920,18 +1009,19 @@ function drawGame() {
 
 function updateEntities() {
     const slowFactor = pulseTimer > 0 ? 0.5 : 1.0;
+    const step = slowFactor * dtScale; // スロー効果込みの実時間ステップ
     enemies = enemies.filter(e => !e.dead);
     for (let i = bullets.length - 1; i >= 0; i--) {
         let b = bullets[i];
         
         if (player.doctrine === 'curve') {
-            const angle = 0.04;
+            const angle = 0.04 * dtScale;
             const nx = b.vx * Math.cos(angle) - b.vy * Math.sin(angle);
             const ny = b.vx * Math.sin(angle) + b.vy * Math.cos(angle);
             b.vx = nx; b.vy = ny;
         }
 
-        b.x += b.vx; b.y += b.vy;
+        b.x += b.vx * dtScale; b.y += b.vy * dtScale;
 
         if (player.doctrine === 'reflect' && !b.reflected) {
             if (b.x < 0 || b.x > canvas.width) {
@@ -944,7 +1034,7 @@ function updateEntities() {
         if (b.y < -50 || b.x < -50 || b.x > canvas.width + 50 || b.y > canvas.height + 50) bullets.splice(i, 1);
     }
     for (let i = enemyBullets.length - 1; i >= 0; i--) {
-        let b = enemyBullets[i]; b.x += b.vx * slowFactor; b.y += b.vy * slowFactor;
+        let b = enemyBullets[i]; b.x += b.vx * step; b.y += b.vy * step;
         if (b.y > canvas.height + 10 || b.x < -10 || b.x > canvas.width + 10) enemyBullets.splice(i, 1);
     }
 
@@ -954,12 +1044,12 @@ function updateEntities() {
         
         if (e.isBoss) {
             // ボスの動き：ゆっくり降りてきて左右に動く
-            if (e.y < 60) e.y += 0.5 * slowFactor;
+            if (e.y < 60) e.y += 0.5 * step;
             const bossMoveSpeed = e.bossType === 'laser' ? 1.2 : e.bossType === 'storm' ? 3 : 2;
-            e.x += Math.sin(frameCount * 0.02) * bossMoveSpeed * slowFactor;
+            e.x += Math.sin(frameCount * 0.02) * bossMoveSpeed * step;
 
             // 新しいオーラエフェクト
-            if (frameCount % 4 === 0) { // 頻度を調整
+            if (everyFrames(4)) { // 頻度を調整
                 const angle = Math.random() * Math.PI * 2;
                 const radius = Math.max(e.w, e.h) / 1.5; // オーラの広がりを調整
                 particles.push({
@@ -976,7 +1066,7 @@ function updateEntities() {
             // --- Quick Tap (QTE) Logic ---
             const qte = e.quickTap;
             if (qte) {
-                qte.timer -= slowFactor;
+                qte.timer -= step;
                 if (qte.timer <= 0) {
                     if (qte.state === 'inactive') {
                         qte.state = 'active';
@@ -997,7 +1087,7 @@ function updateEntities() {
 
             // --- タイミングコアのロジック ---
             const core = e.timingCore;
-            core.timer -= slowFactor;
+            core.timer -= step;
             if (core.timer <= 0) {
                 switch (core.state) {
                     case 'inactive':
@@ -1027,7 +1117,7 @@ function updateEntities() {
             }
             
             // --- スパイラル攻撃のロジック ---
-            e.spiralAttack.timer -= slowFactor;
+            e.spiralAttack.timer -= step;
             if (e.spiralAttack.timer <= 0 && !e.spiralAttack.active) {
                 e.spiralAttack.active = true;
                 e.spiralAttack.timer = e.bossType === 'storm' ? 240 : 180; // 攻撃時間
@@ -1037,7 +1127,7 @@ function updateEntities() {
                     e.spiralAttack.active = false;
                     e.spiralAttack.timer = e.bossType === 'storm' ? 220 : 400; // クールダウン
                 } else {
-                    if (frameCount % (e.bossType === 'storm' ? 2 : 3) === 0) {
+                    if (everyFrames(e.bossType === 'storm' ? 2 : 3)) {
                        const speed = e.bossType === 'storm' ? 3 : 2.5;
                        const spiralWays = e.bossType === 'storm' ? 4 : 2;
                        for(let i = 0; i < spiralWays; i++) {
@@ -1053,7 +1143,7 @@ function updateEntities() {
             }
 
             // --- レーザー攻撃のロジック ---
-            e.laserTimer -= slowFactor;
+            e.laserTimer -= step;
             if (e.laserTimer <= 0 && e.laserState === 'idle') {
                 e.laserState = 'aiming';
                 e.laserTimer = e.bossType === 'laser' ? 55 : 90; // エイミング
@@ -1070,7 +1160,7 @@ function updateEntities() {
                 createParticles(
                     e.x + (e.laserTargetX - e.x) * lerpAmount,
                     e.y + (e.laserTargetY - e.y) * lerpAmount,
-                    '#fff', 2
+                    '#fff', scaledCount(2)
                 );
                 if (e.laserTimer <= 0) {
                     e.laserState = 'idle';
@@ -1079,7 +1169,7 @@ function updateEntities() {
             }
 
             if (e.summonAttack) {
-                e.summonAttack.timer -= slowFactor;
+                e.summonAttack.timer -= step;
                 if (e.summonAttack.timer <= 0) {
                     const summonCount = e.bossType === 'summoner' ? 4 : 1;
                     for (let s = 0; s < summonCount; s++) {
@@ -1106,7 +1196,7 @@ function updateEntities() {
 
             // ボスの攻撃パターン（インフレする）
             const effectiveBossFireRate = Math.floor(e.fireRate / slowFactor);
-            if (frameCount % effectiveBossFireRate === 0) {
+            if (everyFrames(effectiveBossFireRate)) {
                 createParticles(e.x, e.y, '#fff', 5); // 弾発射時にもエフェクト
                 // 放射状攻撃
                 const ways = (e.bossType === 'storm' ? 12 : 8) + bossDefeatedCount * 2;
@@ -1121,8 +1211,8 @@ function updateEntities() {
                 }
             }
         } else if (e.enemyType === 'sniper') {
-            e.y += e.y < 70 ? e.speed * slowFactor : Math.sin(frameCount * 0.05 + e.offset) * 0.3 * slowFactor;
-            e.aimTimer -= slowFactor;
+            e.y += e.y < 70 ? e.speed * step : Math.sin(frameCount * 0.05 + e.offset) * 0.3 * step;
+            e.aimTimer -= step;
             if (e.aimTimer <= 0) {
                 const angle = Math.atan2(player.y - e.y, player.x - e.x);
                 enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(angle) * 5.2, vy: Math.sin(angle) * 5.2 });
@@ -1130,24 +1220,24 @@ function updateEntities() {
                 e.aimTimer = Math.max(45, 95 - gameTimeDifficulty * 2);
             }
         } else if (e.enemyType === 'guardian') {
-            e.y += e.speed * 0.75 * slowFactor;
-            e.x += Math.sin(frameCount * 0.035 + e.offset) * e.sway * slowFactor;
-            if (frameCount % 35 === 0) createParticles(e.x, e.y, '#0ff', 2);
+            e.y += e.speed * 0.75 * step;
+            e.x += Math.sin(frameCount * 0.035 + e.offset) * e.sway * step;
+            if (everyFrames(35)) createParticles(e.x, e.y, '#0ff', 2);
         } else if (e.isCharger) {
             // 反射神経要素：突撃タイプの敵
             if (e.chargeTimer > 0) {
-                e.chargeTimer -= slowFactor; // 溜め中
-                e.y += 0.5 * slowFactor; // 少しずつ降りる
+                e.chargeTimer -= step; // 溜め中
+                e.y += 0.5 * step; // 少しずつ降りる
             } else {
                 // 突撃開始！
-                e.y += e.speed * 5 * slowFactor; // 通常の5倍速
+                e.y += e.speed * 5 * step; // 通常の5倍速
             }
         } else {
             // 通常の敵
-            e.y += e.speed * slowFactor;
-            e.x += Math.sin(frameCount * 0.05 + e.offset) * e.sway * slowFactor;
+            e.y += e.speed * step;
+            e.x += Math.sin(frameCount * 0.05 + e.offset) * e.sway * step;
             const effectiveEnemyFireRate = Math.floor(e.fireRate / slowFactor);
-            if (frameCount % effectiveEnemyFireRate === 0 && e.y < canvas.height - 50) {
+            if (everyFrames(effectiveEnemyFireRate) && e.y < canvas.height - 50) {
                 let angle = Math.atan2(player.y - e.y, player.x - e.x);
                 enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(angle) * 2, vy: Math.sin(angle) * 2 });
             }
@@ -1157,13 +1247,16 @@ function updateEntities() {
     }
 
     for (let i = xpGems.length - 1; i >= 0; i--) {
-        let g = xpGems[i]; g.y += 1 * slowFactor;
+        let g = xpGems[i]; g.y += 1 * step;
         let dx = player.x - g.x, dy = player.y - g.y;
-        if (Math.sqrt(dx*dx + dy*dy) < 50) { g.x += dx * 0.15 * slowFactor; g.y += dy * 0.15 * slowFactor; }
+        if (Math.sqrt(dx*dx + dy*dy) < 50) {
+            const magnetFactor = 1 - Math.pow(1 - 0.15, step);
+            g.x += dx * magnetFactor; g.y += dy * magnetFactor;
+        }
         if (g.y > canvas.height) xpGems.splice(i, 1);
     }
     for (let i = particles.length - 1; i >= 0; i--) {
-        let p = particles[i]; p.x += p.vx; p.y += p.vy; p.life -= 0.05;
+        let p = particles[i]; p.x += p.vx * dtScale; p.y += p.vy * dtScale; p.life -= 0.05 * dtScale;
         if (p.life <= 0) particles.splice(i, 1);
     }
 }
@@ -1236,7 +1329,7 @@ function checkCollisions() {
                 const sx = player.x + Math.cos(angle) * 30;
                 const sy = player.y + Math.sin(angle) * 30;
                 if (rectIntersect(sx, sy, 8, e.x, e.y, e.w, e.h)) {
-                    e.hp -= player.damage * 0.1;
+                    e.hp -= player.damage * 0.1 * dtScale;
                     if (e.hp <= 0) killEnemy(e);
                 }
             }
@@ -1712,6 +1805,7 @@ function executeRevive() {
 function togglePause() {
     if (gameState === 'playing') {
         gameState = 'paused';
+        bgm.pause();
         document.getElementById('pauseMenu').style.display = 'flex';
     } else if (gameState === 'paused') {
         resumeGame();
@@ -1721,6 +1815,7 @@ function togglePause() {
 function resumeGame() {
     gameState = 'playing';
     document.getElementById('pauseMenu').style.display = 'none';
+    if (bgm.getAttribute('src')) playBgm();
     loop();
 }
 
@@ -1730,8 +1825,10 @@ function updateDoctrinesUI() {
     
     doctrinePool.forEach(doc => {
         const div = document.createElement('div');
-        div.className = 'doctrine-card' + (player.doctrine === doc.id ? ' active' : '');
-        div.innerHTML = `<h4>${doc.name}</h4><p>${doc.desc}</p><div style="color: #ffeb3b; font-size: 8px; margin-top: 2px;">${doctrineCost}</div>`;
+        const isActive = player.doctrine === doc.id;
+        div.className = 'doctrine-card' + (isActive ? ' active' : '');
+        div.innerHTML = `<h4>${doc.name}</h4><p>${doc.desc}</p><div style="color: #ffeb3b; font-size: 8px; margin-top: 2px;">${isActive ? 'ACTIVE' : doctrineCost}</div>`;
+        if (isActive) div.style.opacity = '0.6';
         div.onclick = (e) => {
             e.stopPropagation();
             buyDoctrine(doc.id);
@@ -1741,6 +1838,7 @@ function updateDoctrinesUI() {
 }
 
 function buyDoctrine(id) {
+    if (player.doctrine === id) return; // 装備中ドクトリンの再購入防止
     if (score >= doctrineCost) {
         score -= doctrineCost;
         player.doctrine = id;
@@ -1757,7 +1855,7 @@ function triggerScreenShake(magnitude, duration) {
 }
 function updateScreenShake() {
     if (screenShake.duration > 0) {
-        screenShake.duration--;
+        screenShake.duration -= dtScale;
         const sx = (Math.random() - 0.5) * screenShake.magnitude;
         const sy = (Math.random() - 0.5) * screenShake.magnitude;
         ctx.translate(sx, sy);
@@ -1775,8 +1873,8 @@ function triggerSlash(x1, y1, x2, y2) {
 function drawShockwaves() {
     for (let i = shockwaves.length - 1; i >= 0; i--) {
         const sw = shockwaves[i];
-        sw.radius += 4;
-        sw.alpha -= 0.025;
+        sw.radius += 4 * dtScale;
+        sw.alpha -= 0.025 * dtScale;
         if (sw.alpha <= 0) {
             shockwaves.splice(i, 1);
         } else {
@@ -1812,7 +1910,7 @@ function updateTutorial() {
         }
     } else {
         // Tutorial finished
-        tutorialTimer++;
+        tutorialTimer += dtScale;
         if (tutorialTimer > 180) { // 3 seconds after last step
             isTutorialMode = false;
             timeToNextBoss = 60 * 60; // Reset boss timer to normal
@@ -1889,15 +1987,27 @@ let commanderState = {
     recoil: 0, mouseX: 60, mouseY: 20, panic: false
 };
 
-function drawCommander() {
+let lastCommanderTimestamp = null;
+function drawCommander(timestamp) {
     const c = document.getElementById('commanderCanvas');
     if (!c) return;
     const cc = c.getContext('2d');
     cc.clearRect(0, 0, c.width, c.height);
 
+    let commanderDt;
+    if (typeof timestamp === 'number' && lastCommanderTimestamp !== null) {
+        commanderDt = (timestamp - lastCommanderTimestamp) / 1000;
+        lastCommanderTimestamp = timestamp;
+    } else {
+        commanderDt = 1 / 60;
+        lastCommanderTimestamp = typeof timestamp === 'number' ? timestamp : null;
+    }
+    commanderDt = Math.min(Math.max(commanderDt, 0), 0.05);
+    const commanderDtScale = commanderDt * 60;
+
     // 反動の減衰
-    commanderState.recoil *= 0.85;
-    if (Math.random() < 0.01) {
+    commanderState.recoil *= Math.pow(0.85, commanderDtScale);
+    if (Math.random() < 1 - Math.pow(1 - 0.01, commanderDtScale)) {
         commanderState.recoil = 5;
         commanderState.panic = true;
         setTimeout(() => { commanderState.panic = false; }, 500);

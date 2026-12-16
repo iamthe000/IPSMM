@@ -166,8 +166,10 @@ audioFiles.forEach((file) => {
     const seekBar = document.createElement('input');
     seekBar.type = 'range';
     seekBar.min = 0;
+    seekBar.max = 0;
     seekBar.value = 0;
     seekBar.step = 1;
+    seekBar.disabled = true; // 読み込み完了まで無効
 
     const volumeSlider = document.createElement('input');
     volumeSlider.type = 'range';
@@ -178,19 +180,42 @@ audioFiles.forEach((file) => {
     volumeSlider.style.maxWidth = '100px';
     volumeSlider.style.flexGrow = '0.3';
 
+    const statusDisplay = document.createElement('div');
+    statusDisplay.style.cssText = 'font-size: 11px; color: #ffeb3b; margin-top: 6px; display: none;';
+
     controls.appendChild(playBtn);
     controls.appendChild(timeDisplay);
     controls.appendChild(seekBar);
     controls.appendChild(volumeSlider);
     playerContainer.appendChild(controls);
+    playerContainer.appendChild(statusDisplay);
     musicListContainer.appendChild(playerContainer);
 
-    const audio = new Audio(file.src);
+    // 遅延読み込み: 再生ボタンが押されるまで src を設定せず、一切ダウンロードしない
+    const audio = new Audio();
+    audio.preload = 'none';
+    audio.volume = parseFloat(volumeSlider.value);
+    let loadStarted = false;
+    function ensureLoaded() {
+        if (loadStarted) return;
+        loadStarted = true;
+        audio.src = file.src;
+        audio.preload = 'metadata';
+        audio.load();
+    }
     allAudioElements.push({audio: audio, playBtn: playBtn});
 
     audio.addEventListener('loadedmetadata', () => {
         seekBar.max = audio.duration;
+        seekBar.disabled = false;
         timeDisplay.textContent = `0:00 / ${formatTime(audio.duration)}`;
+    });
+
+    audio.addEventListener('error', () => {
+        playBtn.textContent = '▶';
+        if (currentlyPlaying === audio) currentlyPlaying = null;
+        statusDisplay.textContent = '読み込み／再生できませんでした（このブラウザでは形式が未対応の可能性があります）';
+        statusDisplay.style.display = 'block';
     });
 
     audio.addEventListener('timeupdate', () => {
@@ -212,7 +237,27 @@ audioFiles.forEach((file) => {
             allAudioElements.forEach(item => {
                 if(item.audio !== audio) item.playBtn.textContent = '▶';
             });
-            audio.play();
+            statusDisplay.style.display = 'none';
+            // 形式未対応（Oggが一部ブラウザで再生不可等）は事前に知らせる
+            const mime = /\.(ogg|oga)$/i.test(file.src) ? 'audio/ogg'
+                : /\.m4a$/i.test(file.src) ? 'audio/mp4'
+                : /\.mp3$/i.test(file.src) ? 'audio/mpeg' : '';
+            if (mime && audio.canPlayType(mime) === '') {
+                statusDisplay.textContent = 'このブラウザではこの形式を再生できない可能性があります';
+                statusDisplay.style.display = 'block';
+                return;
+            }
+            ensureLoaded(); // ここで初めてダウンロード開始
+            const promise = audio.play();
+            if (promise) {
+                promise.catch(e => {
+                    if (e && e.name === 'AbortError') return;
+                    playBtn.textContent = '▶';
+                    if (currentlyPlaying === audio) currentlyPlaying = null;
+                    statusDisplay.textContent = '再生できませんでした（このブラウザでは形式が未対応の可能性があります）';
+                    statusDisplay.style.display = 'block';
+                });
+            }
             playBtn.textContent = '❚❚';
             currentlyPlaying = audio;
         } else {
