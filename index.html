@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#000000">
     <title>Infinity Pixel Storm: Monochrome Menace</title>
 <link rel="apple-touch-icon" href="icon192x192.PNG">
 <link rel="icon" href="icon192x192.PNG">
@@ -25,6 +26,7 @@
         <div id="topStats">
             <div>
                 <div class="stat" id="scoreDisplay">SCORE: 0</div>
+                <div class="stat" id="shardDisplay">SHARDS: ◆0</div>
                 <div class="stat" id="hpDisplay">HP: 100/100</div>
                 <div class="stat" id="levelDisplay">LV: 1 (0%)</div>
                 <div class="stat" id="critDisplay">CRIT: 5% (x1.5)</div>
@@ -43,7 +45,8 @@
                 "Humanity has repelled the unknown threats and expanded into space. Now, we need you to exterminate the aliens lurking there. Take out as many as you can."
             </div>
         </div>
-        <p style="color:#aaa; font-size:11px; margin-bottom:15px;">DRAG TO MOVE / AUTO FIRE<br>WATCH OUT FOR CHARGERS!</p>
+        <p style="color:#aaa; font-size:11px; margin-bottom:10px;">DRAG TO MOVE / AUTO FIRE<br>WATCH OUT FOR CHARGERS!</p>
+        <p id="bestDisplay" style="color:#ffeb3b; font-size:11px; margin-bottom:15px;"></p>
         <div style="margin-bottom: 20px;">
             <label for="bgmSelect" style="color: #aaa; font-size: 12px; margin-right: 10px;">BGM:</label>
             <select id="bgmSelect" style="background: #333; color: white; border: 1px solid #555; padding: 5px;">
@@ -59,6 +62,22 @@
             <span id="volumeValue" style="color: #aaa; font-size: 12px;">50%</span>
             <button id="muteButton" style="padding: 5px 10px; font-size: 12px; vertical-align: middle; margin-left: 10px;">MUTE</button>
         </div>
+
+        <div style="margin-bottom: 15px; font-size: 11px; color: #aaa; text-align: center;">
+            EFFECTS
+            <label style="margin-left:8px;">SHAKE
+                <select class="effectSelect" data-effect="shake" style="background:#333; color:#fff; border:1px solid #555;">
+                    <option value="0">OFF</option><option value="0.5">LOW</option><option value="1" selected>FULL</option>
+                </select></label>
+            <label style="margin-left:8px;">INVERT
+                <select class="effectSelect" data-effect="invert" style="background:#333; color:#fff; border:1px solid #555;">
+                    <option value="0">OFF</option><option value="0.5">LOW</option><option value="1" selected>FULL</option>
+                </select></label>
+            <label style="margin-left:8px;">FLASH
+                <select class="effectSelect" data-effect="flash" style="background:#333; color:#fff; border:1px solid #555;">
+                    <option value="0">OFF</option><option value="0.5">LOW</option><option value="1" selected>FULL</option>
+                </select></label>
+        </div>
         <button onclick="startGame()">START MISSION</button>
         <br>
         <button onclick="location.href='tutorial.html'">TUTORIAL</button>
@@ -68,7 +87,8 @@
 
 
     <div id="upgradeMenu">
-        <h2>LEVEL UP!</h2>
+        <h2 id="upgradeTitle">LEVEL UP!</h2>
+        <div id="buildDisplay" class="build-display"></div>
         <div id="upgradeWrapper" style="display: flex; width: 100%; justify-content: center; align-items: flex-start;">
             <div id="cardsContainer" style="flex: 1; display: flex; flex-direction: column; align-items: center;"></div>
             <div id="doctrinesContainer" style="width: 100px; display: flex; flex-direction: column; align-items: center; border-left: 1px solid #555; padding: 10px;">
@@ -80,6 +100,22 @@
 
     <div id="pauseMenu">
         <h1>PAUSED</h1>
+        <div id="pauseBuildDisplay" class="build-display"></div>
+        <div style="margin-bottom: 15px; font-size: 11px; color: #aaa; text-align: center;">
+            EFFECTS
+            <label style="margin-left:8px;">SHAKE
+                <select class="effectSelect" data-effect="shake" style="background:#333; color:#fff; border:1px solid #555;">
+                    <option value="0">OFF</option><option value="0.5">LOW</option><option value="1" selected>FULL</option>
+                </select></label>
+            <label style="margin-left:8px;">INVERT
+                <select class="effectSelect" data-effect="invert" style="background:#333; color:#fff; border:1px solid #555;">
+                    <option value="0">OFF</option><option value="0.5">LOW</option><option value="1" selected>FULL</option>
+                </select></label>
+            <label style="margin-left:8px;">FLASH
+                <select class="effectSelect" data-effect="flash" style="background:#333; color:#fff; border:1px solid #555;">
+                    <option value="0">OFF</option><option value="0.5">LOW</option><option value="1" selected>FULL</option>
+                </select></label>
+        </div>
         <button onclick="resumeGame()">RESUME</button>
         <br>
         <button onclick="resetGame()">RESTART</button>
@@ -88,6 +124,7 @@
     <div id="gameOverMenu">
         <div id="gameOverDefault">
             <h1 style="color:#f00">GAME OVER</h1>
+            <p id="newRecordDisplay" style="display:none; color:#ffeb3b; font-weight:bold; margin-bottom:6px;">NEW RECORD!</p>
             <p id="finalScoreScore" style="margin-bottom:10px;">SCORE: 0</p>
             <p id="finalScoreBoss" style="color:#aaa; margin-bottom:10px;">BOSS DEFEATED: 0</p>
             <div id="finalResultDetails"></div>
