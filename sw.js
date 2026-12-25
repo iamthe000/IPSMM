@@ -1,6 +1,6 @@
 // Bump the version suffix whenever the cached files change,
 // so old caches are dropped on activate.
-var CACHE_NAME = 'ipsmm-v3';
+var CACHE_NAME = 'ipsmm-v4';
 // Relative to this service worker's scope, so it works both at
 // https://iamthe000.github.io/IPSMM/ and anywhere else.
 // Only the app shell is precached; audio (about 20MB of BGM) is
@@ -52,6 +52,9 @@ self.addEventListener('fetch', function(event) {
     // Rangeリクエスト（音声の部分取得）はSWで横取りしない
     if (event.request.headers.get('range')) return;
     var url = new URL(event.request.url);
+    // Firebase Realtime Database（ランキング）はキャッシュせず素通しする。
+    // キャッシュすると古いランキングが返ったり、接続が壊れたりするため。
+    if (/\.firebasedatabase\.app$/.test(url.hostname)) return;
     var isAudio = event.request.destination === 'audio'
         || /\.(mp3|ogg|oga|m4a|wav)$/i.test(url.pathname);
     if (isAudio) {
