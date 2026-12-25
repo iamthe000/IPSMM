@@ -1,6 +1,6 @@
 // Bump the version suffix whenever the cached files change,
 // so old caches are dropped on activate.
-var CACHE_NAME = 'ipsmm-v2';
+var CACHE_NAME = 'ipsmm-v3';
 // Relative to this service worker's scope, so it works both at
 // https://iamthe000.github.io/IPSMM/ and anywhere else.
 // Only the app shell is precached; audio (about 20MB of BGM) is
@@ -49,11 +49,34 @@ self.addEventListener('activate', function(event) {
 
 self.addEventListener('fetch', function(event) {
     if (event.request.method !== 'GET') return;
+    // Rangeリクエスト（音声の部分取得）はSWで横取りしない
+    if (event.request.headers.get('range')) return;
+    var url = new URL(event.request.url);
+    var isAudio = event.request.destination === 'audio'
+        || /\.(mp3|ogg|oga|m4a|wav)$/i.test(url.pathname);
+    if (isAudio) {
+        // 音声（BGM合計約20MB）はキャッシュ優先で再検証しない。
+        // 毎回ネットワーク取得を走らせると通信量が大きいため。
+        event.respondWith(
+            caches.match(event.request).then(function(cached) {
+                if (cached) return cached;
+                return fetch(event.request).then(function(response) {
+                    if (response && response.ok) {
+                        var copy = response.clone();
+                        caches.open(CACHE_NAME).then(function(cache) {
+                            cache.put(event.request, copy);
+                        });
+                    }
+                    return response;
+                });
+            })
+        );
+        return;
+    }
     event.respondWith(
         caches.match(event.request).then(function(cached) {
             // Serve from cache immediately, refresh it in the background
-            // so updates arrive on the next load. Media files are cached
-            // here once they have been fetched at least once.
+            // so updates arrive on the next load.
             var network = fetch(event.request)
                 .then(function(response) {
                     if (response && (response.ok || response.type === 'opaque')) {

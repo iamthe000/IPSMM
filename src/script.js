@@ -42,7 +42,69 @@ function playBgm() {
 }
 
 let bgmVolume = 0.5;
-const rerollCost = 1000;
+// スコアとは別の通貨「シャード」。リロールとドクトリン購入に使う
+// （スコアを使うと記録狙いと強化が競合するため分離した）。
+let shards = 0;
+const rerollCost = 8; // シャード
+
+// --- 記録と設定の保存（localStorage） ---
+const SAVE_KEY = 'ipsmm.save.v1';
+let records = { highScore: 0, longestSurvivalFrames: 0, totalBossDefeated: 0, maxLevel: 1 };
+let settings = { bgm: null, volume: 0.5, muted: false, shake: 1, invert: 1, flash: 1 };
+let newRecordThisRun = false;
+function loadSaveData() {
+    try {
+        const raw = localStorage.getItem(SAVE_KEY);
+        if (!raw) return;
+        const data = JSON.parse(raw);
+        if (data.records) records = Object.assign(records, data.records);
+        if (data.settings) settings = Object.assign(settings, data.settings);
+    } catch (e) { /* 保存データが壊れていてもゲームは続行する */ }
+}
+function saveGameData() {
+    try {
+        localStorage.setItem(SAVE_KEY, JSON.stringify({ records, settings }));
+    } catch (e) { /* プライベートモード等では保存できないだけ */ }
+}
+loadSaveData();
+bgmVolume = typeof settings.volume === 'number' ? settings.volume : 0.5;
+
+// --- 効果音（Web Audio合成、音源ファイルなし） ---
+let seContext = null;
+function initSe() {
+    if (!seContext) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) seContext = new AC();
+    }
+    if (seContext && seContext.state === 'suspended') seContext.resume();
+}
+function playSe(type) {
+    if (!seContext || bgm.muted || bgmVolume <= 0) return;
+    const notes = {
+        playerHit: [160, 70, 0.18, 'sawtooth'],
+        levelUp: [660, 990, 0.22, 'square'],
+        bossWarning: [220, 220, 0.4, 'sawtooth'],
+        qte: [880, 1320, 0.25, 'square'],
+        bossDown: [520, 90, 0.7, 'triangle'],
+        upgrade: [740, 1100, 0.15, 'square'],
+        doctrine: [440, 880, 0.2, 'triangle'],
+        revive: [330, 990, 0.5, 'triangle']
+    }[type];
+    if (!notes) return;
+    try {
+        const t = seContext.currentTime;
+        const osc = seContext.createOscillator();
+        const gain = seContext.createGain();
+        osc.type = notes[3];
+        osc.frequency.setValueAtTime(notes[0], t);
+        osc.frequency.exponentialRampToValueAtTime(Math.max(30, notes[1]), t + notes[2]);
+        gain.gain.setValueAtTime(0.12 * bgmVolume, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + notes[2]);
+        osc.connect(gain).connect(seContext.destination);
+        osc.start(t);
+        osc.stop(t + notes[2] + 0.02);
+    } catch (e) { /* SEが鳴らなくてもゲームは続行する */ }
+}
 
 var gameState = 'start';
 var frameCount = 0; // 60fps換算フレーム数（実時間ベースで小数も取る）
@@ -71,6 +133,14 @@ var tutorialStep = 0;
 var tutorialTimer = 0;
 let gameTimeDifficulty = 0;
 let runStartFrame = 0;
+let pendingLevelUps = 0;      // 連続レベルアップの待ち行列
+let pendingBossRewards = 0;   // ボス撃破報酬の待ち行列
+let bossWarningPlayed = false;
+let nextFormationFrame = 60 * 30;
+let formationNotice = '';
+let formationNoticeTimer = 0;
+let pendingEnvironment = null; // 環境イベントの予告中 {type, timer}
+const uiCache = {};            // updateUIのDOM書き換え間引き用
 
 const enemyTypes = {
     normal: 'GUNNER',
@@ -120,14 +190,16 @@ var player = {
     x: 120, y: 280, w: 8, h: 8,
     hp: 100, maxHp: 100,
     level: 1, xp: 0, nextLevelXp: 10,
-    bulletCount: 1, fireRate: 20, damage: 10,
-    bulletSpeed: 5, bulletSize: 4, spread: 0.1, pierce: 0,
+    bulletCount: 1, fireRate: 20, damage: 15,
+    bulletSpeed: 5, bulletSize: 3, spread: 0.1, pierce: 0,
     agility: 0.2, xpGainMultiplier: 1.0, critChance: 0.05, critDamage: 1.5,
     baseColor: '#0ff', // 元の色を保持
     doctrine: null,
     doctrineKillCount: 0,
     hasInversionPulse: false,
     hasExplosionEnlarge: false,
+    reflectCount: 1, curveRate: 0.04, shieldCount: 2,
+    critExplosion: false, stasisPulse: false,
     shotCount: 0,
     nextExplosiveShot: Math.floor(3 + Math.random() * 8),
     acquiredUpgrades: [],
@@ -273,11 +345,126 @@ const upgradePool = [
 const doctrinePool = [
     { id: 'reflect', name: "REFLECT", desc: "自弾の画面枠での一回反射" },
     { id: 'curve', name: "CURVE", desc: "自弾のカーブ" },
-    { id: 'shield', name: "SHIELD", desc: "時機の周りをまわる2つの盾" },
+    { id: 'shield', name: "SHIELD", desc: "自機の周りをまわる2つの盾" },
     { id: 'heal', name: "HEAL", desc: "敵を5体倒したら負のHPの半分を回復" },
     { id: 'lastStand', name: "LAST STAND", desc: "HPが低いほど攻撃速度&会心率UP" }
 ];
-const doctrineCost = 1000;
+const doctrineCost = 15; // シャード
+
+// --- ビルド進化（シナジー） ---
+// 特定のアップグレード／ドクトリンの組み合わせでだけ出現する。
+function upgradeCount(name) {
+    return player.acquiredUpgrades.filter(u => u.name === name).length;
+}
+const evolutionPool = [
+    { name: "MIRROR PIERCE", desc: "進化: 反射が2回になる",
+      requires: () => player.doctrine === 'reflect' && upgradeCount('PIERCING') >= 1,
+      apply: () => { player.reflectCount = 2; } },
+    { name: "CRIT EXPLOSION", desc: "進化: 爆発がクリティカルする",
+      requires: () => player.hasExplosionEnlarge && upgradeCount('CRITICAL HIT') >= 2,
+      apply: () => { player.critExplosion = true; } },
+    { name: "VORTEX CURVE", desc: "進化: カーブが強くなり弾数+1",
+      requires: () => player.doctrine === 'curve' && upgradeCount('MULTI SHOT') >= 2,
+      apply: () => { player.curveRate = 0.09; player.bulletCount++; } },
+    { name: "STASIS PULSE", desc: "進化: 反転中、敵全体に継続ダメージ",
+      requires: () => player.hasInversionPulse && upgradeCount('AGILITY UP') >= 1,
+      apply: () => { player.stasisPulse = true; } },
+    { name: "AEGIS SHIELD", desc: "進化: 盾が3つになる",
+      requires: () => player.doctrine === 'shield' && upgradeCount('VIT UP') >= 1,
+      apply: () => { player.shieldCount = 3; } },
+    { name: "DESPERATE CRIT", desc: "進化: 背水の陣の会心率上昇が倍になる",
+      requires: () => player.doctrine === 'lastStand' && upgradeCount('CRITICAL DAMAGE') >= 1,
+      apply: () => { player.desperateCrit = true; } }
+];
+function availableEvolutions() {
+    return evolutionPool.filter(ev => ev.requires() && upgradeCount(ev.name) === 0);
+}
+function activeSynergyNames() {
+    return evolutionPool.filter(ev => upgradeCount(ev.name) > 0).map(ev => ev.name);
+}
+
+// アップグレードカード用の現在値表示
+function upgradeInfoText(upg) {
+    const n = upgradeCount(upg.name);
+    const cur = {
+        'MULTI SHOT': `弾数 ${player.bulletCount}→${player.bulletCount + 1}`,
+        'RAPID FIRE': `連射間隔 ${player.fireRate.toFixed(1)}→${Math.max(2, player.fireRate * 0.85).toFixed(1)}`,
+        'BIGGER BULLET': `威力 ${player.damage.toFixed(1)}→${(player.damage * 1.4).toFixed(1)}`,
+        'WIDE SPREAD': `弾数 ${player.bulletCount}→${player.bulletCount + 1}`,
+        'PIERCING': `貫通 ${player.pierce}→${player.pierce + 1}`,
+        'VIT UP': `最大HP ${player.maxHp}→${player.maxHp + 50}`,
+        'CHAOS BEAM': `威力 ${player.damage.toFixed(1)}→${(player.damage * 1.8).toFixed(1)}`,
+        'AGILITY UP': `追従 ${player.agility.toFixed(2)}→${Math.min(1, player.agility + 0.08).toFixed(2)}`,
+        'BULLET SPEED UP': `弾速 ${player.bulletSpeed.toFixed(1)}→${(player.bulletSpeed + 1.5).toFixed(1)}`,
+        'LEARNING': `経験値倍率 x${player.xpGainMultiplier.toFixed(2)}→x${(player.xpGainMultiplier + 0.15).toFixed(2)}`,
+        'CRITICAL HIT': `会心率 ${Math.round(player.critChance * 100)}%→${Math.round((player.critChance + 0.05) * 100)}%`,
+        'CRITICAL DAMAGE': `会心倍率 x${player.critDamage.toFixed(1)}→x${(player.critDamage + 0.5).toFixed(1)}`
+    }[upg.name];
+    const parts = [];
+    if (n > 0) parts.push(`取得済み x${n}`);
+    if (cur) parts.push(cur);
+    return parts.join(' / ');
+}
+
+// 取得時の実変化量を記録して適用する。復活時の犠牲で
+// 「上限で頭打ちだった分まで逆算して取得前より弱くなる」問題を防ぐ。
+const SNAPSHOT_STATS = ['bulletCount','fireRate','damage','bulletSize','spread','pierce',
+    'maxHp','agility','bulletSpeed','xpGainMultiplier','critChance','critDamage',
+    'reflectCount','curveRate','shieldCount'];
+function applyUpgrade(upg) {
+    const before = {};
+    SNAPSHOT_STATS.forEach(k => { before[k] = player[k]; });
+    upg.apply();
+    const deltas = {};
+    SNAPSHOT_STATS.forEach(k => { if (player[k] !== before[k]) deltas[k] = player[k] - before[k]; });
+    const record = Object.assign({}, upg, { _deltas: deltas });
+    player.acquiredUpgrades.push(record);
+    return record;
+}
+function sacrificeUpgrade(record) {
+    if (record._deltas) {
+        Object.keys(record._deltas).forEach(k => { player[k] -= record._deltas[k]; });
+    } else if (record.sacrifice) {
+        record.sacrifice();
+    }
+    // 下限・上限でクランプ（取得前より弱くならないように）
+    player.bulletCount = Math.max(1, player.bulletCount);
+    player.pierce = Math.max(0, player.pierce);
+    player.fireRate = Math.min(20, Math.max(2, player.fireRate));
+    player.agility = Math.min(1.0, Math.max(0.2, player.agility));
+    player.maxHp = Math.max(50, player.maxHp);
+    player.hp = Math.min(player.hp, player.maxHp);
+    player.damage = Math.max(1, player.damage);
+    player.bulletSize = Math.max(1, player.bulletSize);
+    player.critChance = Math.max(0.05, player.critChance);
+    player.critDamage = Math.max(1.5, player.critDamage);
+    player.reflectCount = Math.max(1, player.reflectCount);
+    player.shieldCount = Math.max(2, player.shieldCount);
+    // ON/OFF型と進化フラグは、他に取得が残っていなければ戻す
+    if (!player.acquiredUpgrades.some(u => u.name === 'INV PULSE')) player.hasInversionPulse = false;
+    if (!player.acquiredUpgrades.some(u => u.name === 'EXPLOSION')) player.hasExplosionEnlarge = false;
+    if (!player.acquiredUpgrades.some(u => u.name === 'CRIT EXPLOSION')) player.critExplosion = false;
+    if (!player.acquiredUpgrades.some(u => u.name === 'STASIS PULSE')) player.stasisPulse = false;
+    if (!player.acquiredUpgrades.some(u => u.name === 'DESPERATE CRIT')) player.desperateCrit = false;
+}
+
+// 取得済みビルドの表示（ポーズ／レベルアップ画面）
+function updateBuildDisplay() {
+    const doctrine = doctrinePool.find(d => d.id === player.doctrine);
+    const counts = {};
+    player.acquiredUpgrades.forEach(u => { counts[u.name] = (counts[u.name] || 0) + 1; });
+    const list = Object.keys(counts).map(n => counts[n] > 1 ? `${n} x${counts[n]}` : n).join(' / ') || '-';
+    const synergies = activeSynergyNames().join(' / ') || '-';
+    const text =
+        `LV ${player.level} / 弾数 ${player.bulletCount} / 連射 ${player.fireRate.toFixed(1)} / 威力 ${player.damage.toFixed(1)}` +
+        ` / 会心 ${Math.round(player.critChance * 100)}% x${player.critDamage.toFixed(1)} / 貫通 ${player.pierce}` +
+        `<br>DOCTRINE: ${doctrine ? doctrine.name : '-'} / SYNERGY: ${synergies}` +
+        `<br>BUILD: ${list}`;
+    ['buildDisplay', 'pauseBuildDisplay'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = text;
+    });
+}
 
 // --- 色調変換関数 ---
 // ボス戦中は強制的にグレー階調の色を返す
@@ -304,7 +491,19 @@ function updateInputPosition(clientX, clientY) {
     input.y = (clientY - rect.top) * (canvas.height / rect.height);
 }
 window.addEventListener('mousemove', e => { if(gameState === 'playing') updateInputPosition(e.clientX, e.clientY); });
-window.addEventListener('touchmove', e => { e.preventDefault(); if(gameState === 'playing') updateInputPosition(e.touches[0].clientX, e.touches[0].clientY); }, {passive: false});
+// タッチは相対ドラッグ: 最初のタッチ位置を基準に、指の移動量だけ自機が動く。
+// 指の真下に自機が来ないので隠れないし、タッチした瞬間に跳ばない。
+let touchAnchor = null;
+window.addEventListener('touchmove', e => {
+    e.preventDefault();
+    if (gameState !== 'playing' || !touchAnchor) return;
+    const rect = canvas.getBoundingClientRect();
+    const t = e.touches[0];
+    input.x = touchAnchor.inputX + (t.clientX - touchAnchor.clientX) * (canvas.width / rect.width);
+    input.y = touchAnchor.inputY + (t.clientY - touchAnchor.clientY) * (canvas.height / rect.height);
+}, {passive: false});
+window.addEventListener('touchend', () => { touchAnchor = null; });
+window.addEventListener('touchcancel', () => { touchAnchor = null; });
 
 function handleTap(clientX, clientY, isKeyboard = false) {
     if (gameState !== 'playing') return;
@@ -328,6 +527,8 @@ function handleTap(clientX, clientY, isKeyboard = false) {
                 if (dx * dx + dy * dy > tapRadius * tapRadius) return;
             }
             e.hp -= 800 * (bossDefeatedCount + 1);
+            addDamageText(e, 800 * (bossDefeatedCount + 1), true);
+            playSe('qte');
             e.quickTapSuccess = true; // For tutorial
             qte.state = 'cooldown';
             qte.timer = 180 + Math.random() * 120;
@@ -362,10 +563,14 @@ function handleTap(clientX, clientY, isKeyboard = false) {
 }
 
 window.addEventListener('mousedown', e => {
+    initSe();
     handleTap(e.clientX, e.clientY);
 });
 window.addEventListener('touchstart', e => {
-    handleTap(e.touches[0].clientX, e.touches[0].clientY);
+    const t = e.touches[0];
+    initSe();
+    touchAnchor = { clientX: t.clientX, clientY: t.clientY, inputX: input.x, inputY: input.y };
+    handleTap(t.clientX, t.clientY);
 });
 
 window.addEventListener('keydown', e => {
@@ -396,6 +601,21 @@ window.addEventListener('keyup', e => {
 });
 
 
+// タブを離れたら自動ポーズ＋キー状態リセット（BGM鳴りっぱなし・キー入りっぱなし防止）
+function clearKeys() { Object.keys(keys).forEach(k => { keys[k] = false; }); }
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        clearKeys();
+        touchAnchor = null;
+        if (gameState === 'playing') togglePause();
+    }
+});
+window.addEventListener('blur', () => {
+    clearKeys();
+    touchAnchor = null;
+    if (gameState === 'playing') togglePause();
+});
+
 function startGame(tutorial = false) {
     document.getElementById('startMenu').style.display = 'none';
     resetGameData();
@@ -407,7 +627,10 @@ function startGame(tutorial = false) {
         if (tutorialSteps[0].action) tutorialSteps[0].action();
     }
 
+    initSe();
     const bgmSelect = document.getElementById('bgmSelect');
+    settings.bgm = bgmSelect.value;
+    saveGameData();
     bgm.src = bgmSelect.value;
     bgm.volume = bgmVolume;
     playBgm();
@@ -441,13 +664,20 @@ function resetGameData() {
     player.bulletSpeed = 5; player.agility = 0.2; player.xpGainMultiplier = 1.0; player.critChance = 0.05; player.critDamage = 1.5;
     player.doctrine = null; player.doctrineKillCount = 0;
     player.hasInversionPulse = false; player.hasExplosionEnlarge = false; player.shotCount = 0;
+    player.reflectCount = 1; player.curveRate = 0.04; player.shieldCount = 2;
+    player.critExplosion = false; player.stasisPulse = false; player.desperateCrit = false;
     player.nextExplosiveShot = Math.floor(3 + Math.random() * 8);
     player.acquiredUpgrades = [];
     player.canRevive = true;
     player.invincibilityTimer = 0;
     bullets = []; enemies = []; particles = []; xpGems = []; enemyBullets = [];
-    score = 0; frameCount = 0; runStartFrame = 0; gameTimeDifficulty = 0;
-    currentEnvironment = null; nextEnvironmentFrame = 60 * 25; meteors = [];
+    score = 0; shards = 0; frameCount = 0; runStartFrame = 0; gameTimeDifficulty = 0;
+    pendingLevelUps = 0; pendingBossRewards = 0; bossWarningPlayed = false;
+    nextFormationFrame = 60 * 30; formationNotice = ''; formationNoticeTimer = 0;
+    newRecordThisRun = false;
+    input.x = canvas.width / 2; input.y = canvas.height - 50;
+    clearKeys();
+    currentEnvironment = null; pendingEnvironment = null; nextEnvironmentFrame = 60 * 25; meteors = [];
     runStats = createRunStats();
     isTutorialMode = false;
     tutorialStep = 0;
@@ -476,10 +706,19 @@ function setBossEffects(active) {
 }
 function resetBossEffects() { setBossEffects(false); }
 
+const environmentNames = {
+    meteor: 'METEOR SHOWER', gravity: 'GRAVITY SHIFT', repair: 'REPAIR FIELD',
+    nebula: 'BONUS NEBULA (XP x2)', slow: 'SLOW FIELD'
+};
 function startEnvironmentEvent() {
     if (isBossActive || isTutorialMode) return;
     const roll = Math.random();
-    const type = roll < 0.4 ? 'meteor' : roll < 0.7 ? 'gravity' : 'repair';
+    const type = roll < 0.30 ? 'meteor' : roll < 0.55 ? 'gravity'
+        : roll < 0.75 ? 'repair' : roll < 0.90 ? 'nebula' : 'slow';
+    // いきなり始まらず、3秒前に予告する
+    pendingEnvironment = { type, timer: 60 * 3 };
+}
+function activateEnvironmentEvent(type) {
     currentEnvironment = {
         type,
         timer: type === 'repair' ? 60 * 10 : 60 * 12,
@@ -491,7 +730,17 @@ function startEnvironmentEvent() {
 }
 
 function updateEnvironmentEvent() {
-    if (!currentEnvironment && frameCount >= nextEnvironmentFrame && !isBossActive && !isTutorialMode) {
+    if (pendingEnvironment) {
+        if (isBossActive) { pendingEnvironment = null; }
+        else {
+            pendingEnvironment.timer -= dtScale;
+            if (pendingEnvironment.timer <= 0) {
+                activateEnvironmentEvent(pendingEnvironment.type);
+                pendingEnvironment = null;
+            }
+        }
+    }
+    if (!currentEnvironment && !pendingEnvironment && frameCount >= nextEnvironmentFrame && !isBossActive && !isTutorialMode) {
         startEnvironmentEvent();
     }
     if (!currentEnvironment) return;
@@ -516,6 +765,11 @@ function updateEnvironmentEvent() {
                 size: 5 + Math.random() * 5
             });
         }
+    } else if (currentEnvironment.type === 'nebula' && everyFrames(6)) {
+        particles.push({
+            x: Math.random() * canvas.width, y: Math.random() * canvas.height,
+            vx: 0, vy: 0.4, life: 0.8, size: 2, baseColor: '#c77dff'
+        });
     }
 
     for (let i = meteors.length - 1; i >= 0; i--) {
@@ -541,6 +795,14 @@ function updateEnvironmentEvent() {
 }
 
 function drawEnvironmentEvent() {
+    if (currentEnvironment && currentEnvironment.type === 'nebula') {
+        ctx.fillStyle = 'rgba(150, 80, 255, 0.10)';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    if (currentEnvironment && currentEnvironment.type === 'slow') {
+        ctx.fillStyle = 'rgba(60, 120, 255, 0.12)';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
     if (!currentEnvironment) return;
     if (currentEnvironment.type === 'gravity') {
         ctx.fillStyle = 'rgba(255, 235, 59, 0.1)';
@@ -605,10 +867,12 @@ function loop(timestamp) {
     drawShockwaves();
     
     // 画面反転演出 (描画の最後に適用)
-    if (screenInvertTimer > 0 || pulseTimer > 0) {
+    if ((screenInvertTimer > 0 || pulseTimer > 0) && settings.invert > 0) {
         ctx.globalCompositeOperation = 'difference';
+        ctx.globalAlpha = settings.invert;
         ctx.fillStyle = 'white';
         ctx.fillRect(-50, -50, canvas.width + 100, canvas.height + 100);
+        ctx.globalAlpha = 1.0;
         ctx.globalCompositeOperation = 'source-over';
         if (screenInvertTimer > 0) screenInvertTimer -= dtScale;
     }
@@ -644,7 +908,8 @@ function updateGameLogic() {
     input.x = Math.max(0, Math.min(canvas.width, input.x));
     input.y = Math.max(0, Math.min(canvas.height, input.y));
 
-    const agilityFactor = 1 - Math.pow(1 - player.agility, dtScale);
+    const slowFieldFactor = (currentEnvironment && currentEnvironment.type === 'slow') ? 0.65 : 1;
+    const agilityFactor = (1 - Math.pow(1 - player.agility, dtScale)) * slowFieldFactor;
     player.x += (input.x - player.x) * agilityFactor;
     player.y += (input.y - player.y) * agilityFactor;
     player.x = Math.max(player.w, Math.min(canvas.width - player.w, player.x));
@@ -681,26 +946,48 @@ function updateGameLogic() {
     if (!isBossActive) {
         timeToNextBoss -= dtScale;
         if (timeToNextBoss <= 180 && timeToNextBoss > 0) { // 残り3秒で警告
-             document.getElementById('bossWarning').style.display = 'block';
+             const warning = document.getElementById('bossWarning');
+             warning.style.display = 'block';
+             warning.style.animation = settings.flash > 0 ? '' : 'none';
+             if (!bossWarningPlayed) { bossWarningPlayed = true; playSe('bossWarning'); }
         }
         if (timeToNextBoss <= 0) {
             spawnBoss();
         }
         // ボスがいない時だけ雑魚スポーン
-        const spawnRate = Math.max(15, 60 - gameTimeDifficulty * 0.6);
+        const spawnRate = Math.max(18, 60 - gameTimeDifficulty * 0.6);
         if (everyFrames(Math.floor(spawnRate))) {
             if (!isTutorialMode) spawnEnemy();
         }
+        // 編隊出現（約25〜40秒ごと）
+        if (!isTutorialMode && frameCount >= nextFormationFrame) {
+            spawnFormation();
+            nextFormationFrame = frameCount + 60 * (25 + Math.random() * 15);
+        }
     }
 
+    if (formationNoticeTimer > 0) formationNoticeTimer -= dtScale;
     updateEntities();
     checkCollisions();
     updateUI();
+    if (gameState === 'playing' && pendingLevelUps === 0 && pendingBossRewards > 0 && player.hp > 0) {
+        showBossRewardMenu();
+    }
     
     if (player.invincibilityTimer > 0) player.invincibilityTimer -= dtScale;
 
-    if (player.hp <= 0) {
+    if (player.hp <= 0 && gameState === 'playing') {
         gameState = 'gameover';
+        document.getElementById('upgradeMenu').style.display = 'none';
+        const survivalFrames = frameCount - runStartFrame;
+        newRecordThisRun = score > records.highScore;
+        records.highScore = Math.max(records.highScore, score);
+        records.longestSurvivalFrames = Math.max(records.longestSurvivalFrames, survivalFrames);
+        records.maxLevel = Math.max(records.maxLevel, player.level);
+        saveGameData();
+        updateStartMenuRecords();
+        const newRecordEl = document.getElementById('newRecordDisplay');
+        if (newRecordEl) newRecordEl.style.display = newRecordThisRun ? 'block' : 'none';
         document.getElementById('finalScoreScore').innerText = "SCORE: " + score;
         document.getElementById('finalScoreBoss').innerText = "BOSS DEFEATED: " + bossDefeatedCount;
         updateFinalResultDetails();
@@ -742,7 +1029,7 @@ function drawBossBackground() {
 }
 
 function drawPlayer(x, y, alpha = 1.0) {
-    if (player.invincibilityTimer > 0 && Math.floor(frameCount / 5) % 2 === 0) return;
+    if (player.invincibilityTimer > 0 && settings.flash > 0 && Math.floor(frameCount / 5) % 2 === 0) return;
 
     const w = player.w;
     const h = player.h;
@@ -790,7 +1077,7 @@ function drawGame() {
     drawPlayer(player.x, player.y);
 
     if (player.doctrine === 'shield') {
-        const shieldCount = 2;
+        const shieldCount = player.shieldCount;
         for (let i = 0; i < shieldCount; i++) {
             const angle = (frameCount * 0.05) + (i * Math.PI * 2 / shieldCount);
             const sx = player.x + Math.cos(angle) * 30;
@@ -819,10 +1106,10 @@ function drawGame() {
         let drawColor = getColor(e.baseColor, colorType);
         
         // 突撃準備中の敵は色を点滅させる (ボス戦以外)
-        if (!isBossActive && e.isCharger && e.chargeTimer > 0 && Math.floor(e.chargeTimer/10) % 2 === 0) {
+        if (!isBossActive && e.isCharger && e.chargeTimer > 0 && settings.flash > 0 && Math.floor(e.chargeTimer/10) % 2 === 0) {
              drawColor = '#fff'; // 点滅色
         }
-        if (e.enemyType === 'sniper' && e.aimTimer > 0 && Math.floor(e.aimTimer / 8) % 2 === 0) {
+        if (e.enemyType === 'sniper' && e.aimTimer > 0 && settings.flash > 0 && Math.floor(e.aimTimer / 8) % 2 === 0) {
             drawColor = '#fff';
         }
 
@@ -944,15 +1231,40 @@ function drawGame() {
         }
     });
 
+    // ボスHPバー（フェーズ2の境界に目盛り）
+    const boss = enemies.find(e => e.isBoss && !e.dead);
+    if (boss && boss.maxHp > 0) {
+        const barW = canvas.width - 40;
+        const barX = 20, barY = 40;
+        const ratio = Math.max(0, Math.min(1, boss.hp / boss.maxHp));
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+        ctx.fillRect(barX - 1, barY - 1, barW + 2, 8);
+        ctx.fillStyle = boss.phase2 ? '#f00' : '#fff';
+        ctx.fillRect(barX, barY, barW * ratio, 6);
+        ctx.fillStyle = '#ffeb3b';
+        ctx.fillRect(barX + barW / 2, barY - 1, 1, 8); // 50%目盛り
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(barX, barY, barW, 6);
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 8px "M PLUS 1 Code"';
+        ctx.textAlign = 'center';
+        ctx.fillText(`${boss.bossName}${boss.phase2 ? ' - PHASE 2' : ''}  ${Math.ceil(Math.max(0, boss.hp))}/${Math.ceil(boss.maxHp)}`,
+            canvas.width / 2, barY - 3);
+        ctx.textAlign = 'left';
+    }
+
     ctx.fillStyle = getColor('#0f0', 'xp');
     xpGems.forEach(g => ctx.fillRect(g.x - 2, g.y - 2, 4, 4));
 
     particles.forEach(p => {
         ctx.globalAlpha = p.life;
         if (p.isText) {
-            ctx.fillStyle = '#fff';
-            ctx.font = 'bold 12px "M PLUS 1 Code"';
+            ctx.fillStyle = p.textColor || '#fff';
+            ctx.font = `bold ${p.fontSize || 12}px "M PLUS 1 Code"`;
+            ctx.textAlign = 'center';
             ctx.fillText(p.text, p.x, p.y);
+            ctx.textAlign = 'left';
         } else {
             ctx.fillStyle = getColor(p.baseColor, 'particle');
             ctx.fillRect(p.x, p.y, p.size, p.size);
@@ -1008,14 +1320,15 @@ function drawGame() {
 }
 
 function updateEntities() {
-    const slowFactor = pulseTimer > 0 ? 0.5 : 1.0;
+    const slowFactor = (pulseTimer > 0 ? 0.5 : 1.0)
+        * ((currentEnvironment && currentEnvironment.type === 'slow') ? 0.6 : 1.0);
     const step = slowFactor * dtScale; // スロー効果込みの実時間ステップ
     enemies = enemies.filter(e => !e.dead);
     for (let i = bullets.length - 1; i >= 0; i--) {
         let b = bullets[i];
         
         if (player.doctrine === 'curve') {
-            const angle = 0.04 * dtScale;
+            const angle = player.curveRate * dtScale;
             const nx = b.vx * Math.cos(angle) - b.vy * Math.sin(angle);
             const ny = b.vx * Math.sin(angle) + b.vy * Math.cos(angle);
             b.vx = nx; b.vy = ny;
@@ -1023,11 +1336,15 @@ function updateEntities() {
 
         b.x += b.vx * dtScale; b.y += b.vy * dtScale;
 
-        if (player.doctrine === 'reflect' && !b.reflected) {
+        if (player.doctrine === 'reflect' && (b.reflectsLeft === undefined ? player.reflectCount : b.reflectsLeft) > 0) {
             if (b.x < 0 || b.x > canvas.width) {
-                b.vx *= -1; b.reflected = true;
+                b.vx *= -1;
+                b.x = Math.max(0, Math.min(canvas.width, b.x));
+                b.reflectsLeft = (b.reflectsLeft === undefined ? player.reflectCount : b.reflectsLeft) - 1;
             } else if (b.y < 0 || b.y > canvas.height) {
-                b.vy *= -1; b.reflected = true;
+                b.vy *= -1;
+                b.y = Math.max(0, Math.min(canvas.height, b.y));
+                b.reflectsLeft = (b.reflectsLeft === undefined ? player.reflectCount : b.reflectsLeft) - 1;
             }
         }
 
@@ -1038,14 +1355,32 @@ function updateEntities() {
         if (b.y > canvas.height + 10 || b.x < -10 || b.x > canvas.width + 10) enemyBullets.splice(i, 1);
     }
 
+    if (pulseTimer > 0 && player.stasisPulse && everyFrames(30)) {
+        enemies.forEach(e => {
+            if (e.dead) return;
+            e.hp -= player.damage * 0.5;
+            if (e.hp <= 0) killEnemy(e);
+        });
+    }
     for (let i = enemies.length - 1; i >= 0; i--) {
         let e = enemies[i];
         if (e.dead) continue;
         
         if (e.isBoss) {
+            // HP50%以下でフェーズ2: 速く・激しくなる
+            if (!e.phase2 && e.maxHp > 0 && e.hp <= e.maxHp / 2) {
+                e.phase2 = true;
+                triggerScreenShake(12, 30);
+                triggerShockwave(e.x, e.y);
+                playSe('bossWarning');
+                particles.push({
+                    x: e.x, y: e.y - 30, vx: 0, vy: -0.6, life: 1.6, size: 0,
+                    baseColor: '#f00', isText: true, text: 'PHASE 2!', textColor: '#f00', fontSize: 16
+                });
+            }
             // ボスの動き：ゆっくり降りてきて左右に動く
             if (e.y < 60) e.y += 0.5 * step;
-            const bossMoveSpeed = e.bossType === 'laser' ? 1.2 : e.bossType === 'storm' ? 3 : 2;
+            const bossMoveSpeed = (e.bossType === 'laser' ? 1.2 : e.bossType === 'storm' ? 3 : 2) * (e.phase2 ? 1.35 : 1);
             e.x += Math.sin(frameCount * 0.02) * bossMoveSpeed * step;
 
             // 新しいオーラエフェクト
@@ -1129,7 +1464,7 @@ function updateEntities() {
                 } else {
                     if (everyFrames(e.bossType === 'storm' ? 2 : 3)) {
                        const speed = e.bossType === 'storm' ? 3 : 2.5;
-                       const spiralWays = e.bossType === 'storm' ? 4 : 2;
+                       const spiralWays = (e.bossType === 'storm' ? 4 : 2) + (e.phase2 ? 1 : 0);
                        for(let i = 0; i < spiralWays; i++) {
                            const angle = e.spiralAttack.angle + (Math.PI * 2 / spiralWays) * i;
                            enemyBullets.push({ 
@@ -1146,7 +1481,7 @@ function updateEntities() {
             e.laserTimer -= step;
             if (e.laserTimer <= 0 && e.laserState === 'idle') {
                 e.laserState = 'aiming';
-                e.laserTimer = e.bossType === 'laser' ? 55 : 90; // エイミング
+                e.laserTimer = (e.bossType === 'laser' ? 55 : 90) * (e.phase2 ? 0.75 : 1); // エイミング
                 e.laserTargetX = player.x;
                 e.laserTargetY = player.y;
             } else if (e.laserState === 'aiming') {
@@ -1171,7 +1506,7 @@ function updateEntities() {
             if (e.summonAttack) {
                 e.summonAttack.timer -= step;
                 if (e.summonAttack.timer <= 0) {
-                    const summonCount = e.bossType === 'summoner' ? 4 : 1;
+                    const summonCount = (e.bossType === 'summoner' ? 4 : 1) + (e.phase2 ? 2 : 0);
                     for (let s = 0; s < summonCount; s++) {
                         enemies.push({
                             x: 20 + Math.random() * (canvas.width - 40), y: -15,
@@ -1190,7 +1525,7 @@ function updateEntities() {
                         });
                     }
                     createParticles(e.x, e.y, '#9cffd9', 12);
-                    e.summonAttack.timer = e.bossType === 'summoner' ? 170 : 520;
+                    e.summonAttack.timer = (e.bossType === 'summoner' ? 170 : 520) * (e.phase2 ? 0.75 : 1);
                 }
             }
 
@@ -1199,7 +1534,7 @@ function updateEntities() {
             if (everyFrames(effectiveBossFireRate)) {
                 createParticles(e.x, e.y, '#fff', 5); // 弾発射時にもエフェクト
                 // 放射状攻撃
-                const ways = (e.bossType === 'storm' ? 12 : 8) + bossDefeatedCount * 2;
+                const ways = (e.bossType === 'storm' ? 12 : 8) + bossDefeatedCount * 2 + (e.phase2 ? 2 : 0);
                 for(let j=0; j<ways; j++) {
                     let angle = (Math.PI * 2 / ways) * j + frameCount*0.01;
                     enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(angle)*3, vy: Math.sin(angle)*3 });
@@ -1273,7 +1608,7 @@ function checkCollisions() {
                 let effectiveCritChance = player.critChance;
                 if (player.doctrine === 'lastStand') {
                     const hpRatio = player.hp / player.maxHp;
-                    effectiveCritChance = player.critChance + (1.0 - hpRatio) * 0.4; // HPが低いほど最大+40%
+                    effectiveCritChance = player.critChance + (1.0 - hpRatio) * (player.desperateCrit ? 0.8 : 0.4);
                 }
                 if (Math.random() < effectiveCritChance) {
                     finalDamage *= player.critDamage;
@@ -1283,6 +1618,7 @@ function checkCollisions() {
                     finalDamage *= 0.45;
                 }
                 e.hp -= finalDamage;
+                if (e.isBoss) addDamageText(e, finalDamage, isCritical);
 
                 if (isCritical) {
                     createParticles(e.x, e.y, '#ffeb3b', 15); // クリティカルヒットエフェクト
@@ -1302,7 +1638,14 @@ function checkCollisions() {
                         const dx = otherE.x - b.x;
                         const dy = otherE.y - b.y;
                         if (Math.sqrt(dx*dx + dy*dy) < 60) { // 範囲を40から60へ拡大
-                            otherE.hp -= player.damage * 1.5; // 周囲ダメージを0.5から1.5へ強化
+                            let aoeDamage = player.damage * 1.5;
+                            let aoeCrit = false;
+                            if (player.critExplosion && Math.random() < effectiveCritChance) {
+                                aoeDamage *= player.critDamage;
+                                aoeCrit = true;
+                            }
+                            otherE.hp -= aoeDamage;
+                            if (otherE.isBoss) addDamageText(otherE, aoeDamage, aoeCrit);
                             if (otherE.hp <= 0) killEnemy(otherE);
                         }
                     }
@@ -1323,7 +1666,7 @@ function checkCollisions() {
         if (rectIntersect(player.x, player.y, 4, e.x, e.y, e.w, e.h)) hit = true;
 
         if (player.doctrine === 'shield') {
-            const shieldCount = 2;
+            const shieldCount = player.shieldCount;
             for (let i = 0; i < shieldCount; i++) {
                 const angle = (frameCount * 0.05) + (i * Math.PI * 2 / shieldCount);
                 const sx = player.x + Math.cos(angle) * 30;
@@ -1343,6 +1686,8 @@ function checkCollisions() {
             if (Math.sqrt(dx*dx + dy*dy) < player.w/2 + core.radius) {
                 // 成功！
                 e.hp -= 500 * (bossDefeatedCount + 1);
+                addDamageText(e, 500 * (bossDefeatedCount + 1), true);
+                playSe('qte');
                 e.timingCoreSuccess = true; // For tutorial
                 core.state = 'cooldown';
                 core.timer = 240; // 4秒の長めのクールダウン
@@ -1375,7 +1720,7 @@ function checkCollisions() {
         }
 
         if (player.doctrine === 'shield') {
-            const shieldCount = 2;
+            const shieldCount = player.shieldCount;
             let shielded = false;
             for (let i = 0; i < shieldCount; i++) {
                 const angle = (frameCount * 0.05) + (i * Math.PI * 2 / shieldCount);
@@ -1407,9 +1752,21 @@ function rectIntersect(x1, y1, s1, x2, y2, w2, h2) {
            y2 - h2/2 < y1 + s1/2 && y2 + h2/2 > y1 - s1/2;
 }
 
+function addDamageText(e, amount, isCritical) {
+    if (particles.filter(p => p.isText).length > 14) return;
+    particles.push({
+        x: e.x + (Math.random() - 0.5) * 30, y: e.y - e.h / 2 - 4,
+        vx: 0, vy: -0.7, life: 1.0, size: 0, baseColor: '#fff',
+        isText: true, text: String(Math.round(amount)),
+        textColor: isCritical ? '#ffeb3b' : '#fff',
+        fontSize: isCritical ? 14 : 10
+    });
+}
+
 function applyPlayerDamage(amount) {
     if (player.invincibilityTimer > 0) return;
     player.hp -= amount;
+    playSe('playerHit');
     runStats.damageTaken += amount;
     createParticles(player.x, player.y, '#f00', 5);
     if (player.hp < 0) player.hp = 0;
@@ -1443,7 +1800,7 @@ function spawnPlayerBullets() {
             vx: Math.cos(angle) * player.bulletSpeed, vy: Math.sin(angle) * player.bulletSpeed,
             size: isExplosive ? player.bulletSize * 2 : player.bulletSize, 
             pierce: player.pierce, dead: false,
-            reflected: false,
+            reflected: false, reflectsLeft: player.reflectCount,
             isExplosive: isExplosive
         });
     }
@@ -1478,6 +1835,7 @@ function calculatePlayerPowerLevel() {
 // ボススポーン関数
 function spawnBoss() {
     isBossActive = true;
+    bossWarningPlayed = false;
     setBossEffects(true);
 
     // 既存の敵と弾を一掃
@@ -1496,6 +1854,8 @@ function spawnBoss() {
         w: Math.min(120, 50 * sizeMultiplier), // サイズ上限
         h: Math.min(120, 50 * sizeMultiplier),
         hp: 1500 * hpMultiplier * (bossInfo.id === 'summoner' ? 0.85 : 1),
+        maxHp: 1500 * hpMultiplier * (bossInfo.id === 'summoner' ? 0.85 : 1),
+        phase2: false,
         fireRate: Math.max(5, (bossInfo.id === 'storm' ? 22 : 30) / attackMultiplier), // 連射速度上限
         baseColor: bossInfo.color,
         isBoss: true,
@@ -1534,15 +1894,19 @@ function spawnBoss() {
     });
 }
 
-function spawnEnemy() {
-    const diff = 1 + (gameTimeDifficulty * 0.15);
+function spawnEnemy(overrides = {}) {
+    // 難易度は線形ではなく逓減させる（後半に崩壊しないように）
+    const diff = 1 + Math.pow(gameTimeDifficulty, 0.75) * 0.35;
     // 10%の確率で「突撃タイプ（反射神経要素）」をスポーン
-    const isCharger = Math.random() < 0.1 + (gameTimeDifficulty * 0.005);
+    const isCharger = overrides.isCharger !== undefined ? overrides.isCharger
+        : Math.random() < Math.min(0.22, 0.1 + (gameTimeDifficulty * 0.002));
     // 3%の確率でレア敵（シルクハット）をスポーン (突撃タイプではない場合)
-    const isRare = !isCharger && Math.random() < 0.03;
+    const isRare = overrides.isRare !== undefined ? overrides.isRare
+        : (!isCharger && Math.random() < 0.03);
     const specialRoll = Math.random();
     let enemyType = isCharger ? 'charger' : 'normal';
-    if (!isCharger && !isRare && gameTimeDifficulty >= 2) {
+    if (overrides.enemyType) enemyType = overrides.enemyType;
+    else if (!isCharger && !isRare && gameTimeDifficulty >= 2) {
         if (specialRoll < Math.min(0.11, 0.04 + gameTimeDifficulty * 0.004)) {
             enemyType = 'sniper';
         } else if (specialRoll < Math.min(0.22, 0.09 + gameTimeDifficulty * 0.006)) {
@@ -1576,13 +1940,16 @@ function spawnEnemy() {
         baseColor = '#00bcd4';
     }
 
-    enemies.push({
-        x: Math.random() * (canvas.width - 20) + 10, y: -20,
+    const enemy = {
+        x: Math.max(12, Math.min(canvas.width - 12, overrides.x !== undefined ? overrides.x : Math.random() * (canvas.width - 20) + 10)),
+        y: overrides.y !== undefined ? overrides.y : -20,
         w: w, h: h,
-        hp: hp,
-        speed: 1 + Math.random() + (gameTimeDifficulty * 0.02),
-        sway: Math.random() * 2, offset: Math.random() * 100,
-        fireRate: Math.max(30, 120 - gameTimeDifficulty),
+        hp: hp * (overrides.hpScale || 1),
+        speed: overrides.speed !== undefined ? overrides.speed
+            : 1 + Math.random() + Math.min(1.5, gameTimeDifficulty * 0.01),
+        sway: overrides.sway !== undefined ? overrides.sway : Math.random() * 2,
+        offset: Math.random() * 100,
+        fireRate: Math.max(45, 120 - gameTimeDifficulty),
         baseColor: baseColor,
         enemyType: isRare ? 'rare' : enemyType,
         isCharger: isCharger,
@@ -1590,7 +1957,40 @@ function spawnEnemy() {
         chargeTimer: isCharger ? 90 : 0, // 90フレーム(1.5秒)溜める
         aimTimer: enemyType === 'sniper' ? 70 : 0,
         isFragment: false
-    });
+    };
+    enemies.push(enemy);
+    return enemy;
+}
+
+// 敵の編隊出現: 横一列 / V字 / 両端挟撃 / ガーディアン護衛
+function spawnFormation() {
+    const patterns = ['line', 'v', 'pincer', 'escort'];
+    const pattern = patterns[Math.floor(Math.random() * patterns.length)];
+    const cx = 50 + Math.random() * (canvas.width - 100);
+    if (pattern === 'line') {
+        for (let i = 0; i < 5; i++) {
+            spawnEnemy({ x: 30 + i * ((canvas.width - 60) / 4), y: -20, enemyType: 'normal', sway: 0, speed: 1.1 });
+        }
+        formationNotice = 'FORMATION: LINE';
+    } else if (pattern === 'v') {
+        for (let i = -2; i <= 2; i++) {
+            spawnEnemy({ x: cx + i * 34, y: -20 - Math.abs(i) * 26, enemyType: 'normal', sway: 0.4, speed: 1.2 });
+        }
+        formationNotice = 'FORMATION: V';
+    } else if (pattern === 'pincer') {
+        spawnEnemy({ x: 18, y: -20, isCharger: true, enemyType: 'charger' });
+        spawnEnemy({ x: canvas.width - 18, y: -20, isCharger: true, enemyType: 'charger' });
+        spawnEnemy({ x: cx, y: -50, enemyType: 'sniper' });
+        formationNotice = 'FORMATION: PINCER';
+    } else {
+        spawnEnemy({ x: cx, y: -30, enemyType: 'guardian' });
+        [-36, 36].forEach(dx => {
+            spawnEnemy({ x: cx + dx, y: -20, enemyType: 'normal', sway: 0.3 });
+            spawnEnemy({ x: cx + dx, y: -60, enemyType: 'normal', sway: 0.3 });
+        });
+        formationNotice = 'FORMATION: ESCORT';
+    }
+    formationNoticeTimer = 60 * 2.5;
 }
 
 function killEnemy(e) {
@@ -1621,7 +2021,13 @@ function killEnemy(e) {
         bossDefeatedCount++;
         runStats.bossesByType[e.bossType || 'core'] = (runStats.bossesByType[e.bossType || 'core'] || 0) + 1;
         timeToNextBoss = 60 * 60; // タイマーリセット
+        bossWarningPlayed = false;
         setBossEffects(false); // 色を戻す
+        shards += 30;
+        records.totalBossDefeated++;
+        saveGameData();
+        playSe('bossDown');
+        if (!isTutorialMode) pendingBossRewards++;
         // 大量のXP
         for(let i=0; i<20; i++) xpGems.push({x: e.x+(Math.random()-0.5)*e.w, y: e.y+(Math.random()-0.5)*e.h, val: 50});
         score += 5000 * (bossDefeatedCount + 1);
@@ -1649,6 +2055,8 @@ function killEnemy(e) {
         }
         createParticles(e.x, e.y, isBossActive ? '#fff' : e.baseColor, 10);
         score += 100;
+        shards += e.isRare ? 8 : e.enemyType === 'guardian' ? 3
+            : e.enemyType === 'splitter' ? 2 : e.isFragment ? 0 : 1;
         xpGems.push({ x: e.x, y: e.y, val: 5 + (gameTimeDifficulty * 0.8) });
     }
 }
@@ -1663,14 +2071,29 @@ function createParticles(x, y, color, count) {
 }
 
 function addXp(amount) {
-    player.xp += amount * player.xpGainMultiplier;
-    if (player.xp >= player.nextLevelXp) {
+    const nebulaFactor = (currentEnvironment && currentEnvironment.type === 'nebula') ? 2 : 1;
+    player.xp += amount * player.xpGainMultiplier * nebulaFactor;
+    // 大量のXPでもレベルアップを1回で打ち切らず、キューに積んで連続選択させる
+    while (player.xp >= player.nextLevelXp) {
         player.xp -= player.nextLevelXp;
         player.level++;
         runStats.maxLevel = Math.max(runStats.maxLevel, player.level);
         player.nextLevelXp = Math.floor(player.nextLevelXp * 1.25 + 20);
+        pendingLevelUps++;
+    }
+    if (pendingLevelUps > 0 && gameState === 'playing') {
+        playSe('levelUp');
         showUpgradeMenu();
     }
+}
+
+// レベルアップとボス報酬の待ち行列を順に処理し、無ければゲーム再開
+function processPendingMenus() {
+    if (pendingLevelUps > 0) { showUpgradeMenu(); return; }
+    if (pendingBossRewards > 0) { showBossRewardMenu(); return; }
+    document.getElementById('upgradeMenu').style.display = 'none';
+    gameState = 'playing';
+    loop();
 }
 
 function formatRunTime(frames) {
@@ -1701,7 +2124,12 @@ function updateFinalResultDetails() {
         .map(type => `${bossNames[type] || type}: ${runStats.bossesByType[type]}`)
         .join(' / ') || '-';
     const rows = [
+        ['BEST SCORE', records.highScore],
         ['SURVIVAL', formatRunTime(frameCount - runStartFrame)],
+        ['LONGEST', formatRunTime(records.longestSurvivalFrames)],
+        ['TOTAL BOSS', records.totalBossDefeated],
+        ['SHARDS LEFT', shards],
+        ['SYNERGY', activeSynergyNames().join(' / ') || '-'],
         ['MAX LV', runStats.maxLevel],
         ['UPGRADES', runStats.upgradesChosen],
         ['KILLS', Math.max(0, runStats.enemiesKilled - bossDefeatedCount)],
@@ -1720,39 +2148,111 @@ function showUpgradeMenu() {
     const container = document.getElementById('cardsContainer');
     container.innerHTML = '';
     menu.style.display = 'flex';
+    document.getElementById('upgradeTitle').innerText =
+        pendingLevelUps > 1 ? `LEVEL UP! (あと${pendingLevelUps}回)` : 'LEVEL UP!';
     updateDoctrinesUI();
+    updateBuildDisplay();
 
-    // Pick 3 unique upgrades
-    const pool = [...upgradePool];
-    for(let i=0; i<3; i++) {
-        if (pool.length === 0) break;
+    // ON/OFF型（INV PULSE / EXPLOSION）は取得済みなら抽選から外す
+    const pool = upgradePool.filter(upg =>
+        !((upg.name === 'INV PULSE' && player.hasInversionPulse) ||
+          (upg.name === 'EXPLOSION' && player.hasExplosionEnlarge)));
+    const picks = [];
+    // 進化条件を満たしていれば1枠を進化カードにする（狙って組めるように）
+    const evolutions = availableEvolutions();
+    if (evolutions.length > 0) {
+        picks.push(evolutions[Math.floor(Math.random() * evolutions.length)]);
+    }
+    while (picks.length < 3 && pool.length > 0) {
         const idx = Math.floor(Math.random() * pool.length);
-        const upg = pool.splice(idx, 1)[0];
-        
+        picks.push(pool.splice(idx, 1)[0]);
+    }
+    picks.forEach(upg => {
         const card = document.createElement('div');
         card.className = 'card';
-        card.innerHTML = `<h3>${upg.name}</h3><p>${upg.desc}</p>`;
+        const info = upgradeInfoText(upg);
+        card.innerHTML = `<h3>${upg.name}</h3><p>${upg.desc}</p>` +
+            (info ? `<p style="color:#0ff; margin-top:4px;">${info}</p>` : '');
         card.onclick = () => {
-            upg.apply();
-            player.acquiredUpgrades.push(upg);
+            applyUpgrade(upg);
             runStats.upgradesChosen++;
-            menu.style.display = 'none';
-            gameState = 'playing';
-            loop();
+            pendingLevelUps = Math.max(0, pendingLevelUps - 1);
+            playSe('upgrade');
+            updateUI();
+            processPendingMenus();
         };
         container.appendChild(card);
-    }
+    });
 
     const rerollBtn = document.getElementById('rerollButton');
-    rerollBtn.innerText = `REROLL (COST: ${rerollCost})`;
+    rerollBtn.style.display = '';
+    rerollBtn.innerText = `REROLL (◆${rerollCost})`;
     rerollBtn.onclick = () => {
-        if (score >= rerollCost) {
-            score -= rerollCost;
+        if (shards >= rerollCost) {
+            shards -= rerollCost;
             updateUI();
             showUpgradeMenu();
         }
     };
-    rerollBtn.disabled = score < rerollCost;
+    rerollBtn.disabled = shards < rerollCost;
+}
+
+// ボス撃破報酬の3択
+function showBossRewardMenu() {
+    gameState = 'upgrade';
+    const menu = document.getElementById('upgradeMenu');
+    const container = document.getElementById('cardsContainer');
+    container.innerHTML = '';
+    menu.style.display = 'flex';
+    document.getElementById('upgradeTitle').innerText = 'BOSS REWARD!';
+    updateDoctrinesUI();
+    updateBuildDisplay();
+    document.getElementById('rerollButton').style.display = 'none';
+
+    const rewards = [
+        { name: 'FULL REPAIR', desc: 'HPを全回復する',
+          apply: () => { player.hp = player.maxHp; } },
+        { name: 'SHARD CACHE', desc: 'シャード+40',
+          apply: () => { shards += 40; } },
+        { name: 'RARE UPGRADE', desc: 'ランダムな強化を2つ得る',
+          apply: () => {
+              const pool = upgradePool.filter(upg =>
+                  !((upg.name === 'INV PULSE' && player.hasInversionPulse) ||
+                    (upg.name === 'EXPLOSION' && player.hasExplosionEnlarge)));
+              for (let i = 0; i < 2 && pool.length > 0; i++) {
+                  const upg = pool.splice(Math.floor(Math.random() * pool.length), 1)[0];
+                  applyUpgrade(upg);
+                  runStats.upgradesChosen++;
+              }
+          } }
+    ];
+    const unownedDoctrines = doctrinePool.filter(d => d.id !== player.doctrine);
+    if (unownedDoctrines.length > 0) {
+        rewards.push({ name: 'FREE DOCTRINE', desc: 'ランダムなドクトリンを無料で装備',
+            apply: () => {
+                const doc = unownedDoctrines[Math.floor(Math.random() * unownedDoctrines.length)];
+                player.doctrine = doc.id;
+                player.doctrineKillCount = 0;
+            } });
+    }
+    // 4候補から3つ提示
+    const picks = [];
+    while (picks.length < 3 && rewards.length > 0) {
+        picks.push(rewards.splice(Math.floor(Math.random() * rewards.length), 1)[0]);
+    }
+    picks.forEach(reward => {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `<h3>${reward.name}</h3><p>${reward.desc}</p>`;
+        card.onclick = () => {
+            reward.apply();
+            pendingBossRewards = Math.max(0, pendingBossRewards - 1);
+            playSe('upgrade');
+            updateUI();
+            processPendingMenus();
+        };
+        container.appendChild(card);
+    });
 }
 
 function showReviveConfirm() {
@@ -1772,7 +2272,7 @@ function confirmRevive() {
     } else {
         const idx = Math.floor(Math.random() * player.acquiredUpgrades.length);
         const sacrificed = player.acquiredUpgrades.splice(idx, 1)[0];
-        sacrificed.sacrifice();
+        sacrificeUpgrade(sacrificed);
         document.getElementById('sacrificeMessage').innerText = `スキル「${sacrificed.name}」が犠牲になりました。`;
     }
 
@@ -1786,6 +2286,7 @@ function executeRevive() {
     document.getElementById('gameOverDefault').style.display = 'flex'; // 次回のために戻しておく
 
     player.hp = player.maxHp;
+    playSe('revive');
     player.canRevive = false;
     player.invincibilityTimer = 180;
     
@@ -1805,7 +2306,9 @@ function executeRevive() {
 function togglePause() {
     if (gameState === 'playing') {
         gameState = 'paused';
+        clearKeys();
         bgm.pause();
+        updateBuildDisplay();
         document.getElementById('pauseMenu').style.display = 'flex';
     } else if (gameState === 'paused') {
         resumeGame();
@@ -1827,7 +2330,7 @@ function updateDoctrinesUI() {
         const div = document.createElement('div');
         const isActive = player.doctrine === doc.id;
         div.className = 'doctrine-card' + (isActive ? ' active' : '');
-        div.innerHTML = `<h4>${doc.name}</h4><p>${doc.desc}</p><div style="color: #ffeb3b; font-size: 8px; margin-top: 2px;">${isActive ? 'ACTIVE' : doctrineCost}</div>`;
+        div.innerHTML = `<h4>${doc.name}</h4><p>${doc.desc}</p><div style="color: #ffeb3b; font-size: 8px; margin-top: 2px;">${isActive ? 'ACTIVE' : '◆' + doctrineCost}</div>`;
         if (isActive) div.style.opacity = '0.6';
         div.onclick = (e) => {
             e.stopPropagation();
@@ -1839,19 +2342,21 @@ function updateDoctrinesUI() {
 
 function buyDoctrine(id) {
     if (player.doctrine === id) return; // 装備中ドクトリンの再購入防止
-    if (score >= doctrineCost) {
-        score -= doctrineCost;
+    if (shards >= doctrineCost) {
+        shards -= doctrineCost;
         player.doctrine = id;
         player.doctrineKillCount = 0;
+        playSe('doctrine');
         updateUI();
         updateDoctrinesUI();
+        updateBuildDisplay();
     }
 }
 
 // --- エフェクト関数群 ---
 function triggerScreenShake(magnitude, duration) {
-    screenShake.magnitude = magnitude;
-    screenShake.duration = duration;
+    screenShake.magnitude = magnitude * settings.shake;
+    screenShake.duration = settings.shake > 0 ? duration : 0;
 }
 function updateScreenShake() {
     if (screenShake.duration > 0) {
@@ -1919,27 +2424,48 @@ function updateTutorial() {
     }
 }
 
+function setUiText(id, text) {
+    if (uiCache[id] === text) return;
+    uiCache[id] = text;
+    const el = document.getElementById(id);
+    if (el) el.innerText = text;
+}
 function updateUI() {
-    document.getElementById('scoreDisplay').innerText = `SCORE: ${score}`;
-    document.getElementById('hpDisplay').innerText = `HP: ${Math.floor(player.hp)}/${player.maxHp}`;
-    
+    setUiText('scoreDisplay', `SCORE: ${score}`);
+    setUiText('shardDisplay', `SHARDS: ◆${shards}`);
+    setUiText('hpDisplay', `HP: ${Math.floor(player.hp)}/${player.maxHp}`);
+
     const xpPercent = Math.floor((player.xp / player.nextLevelXp) * 100);
-    document.getElementById('levelDisplay').innerText = `LV: ${player.level} (${xpPercent}%)`;
-    
+    setUiText('levelDisplay', `LV: ${player.level} (${xpPercent}%)`);
+
     const critChance = Math.round(player.critChance * 100);
-    document.getElementById('critDisplay').innerText = `CRIT: ${critChance}% (x${player.critDamage.toFixed(1)})`;
+    setUiText('critDisplay', `CRIT: ${critChance}% (x${player.critDamage.toFixed(1)})`);
 
     // ボスまでの残り時間を秒で表示
     const secondsToBoss = Math.max(0, Math.ceil(timeToNextBoss / 60));
-    document.getElementById('bossTimerDisplay').innerText = isBossActive ? "BOSS FIGHT!" : `NEXT BOSS: ${secondsToBoss}`;
-    document.getElementById('bossTimerDisplay').style.color = (timeToNextBoss < 180 && !isBossActive) ? '#f00' : '#fff';
-    const eventDisplay = document.getElementById('eventDisplay');
-    if (currentEnvironment) {
-        const eventNames = { meteor: 'METEOR SHOWER', gravity: 'GRAVITY SHIFT', repair: 'REPAIR FIELD' };
-        eventDisplay.innerText = `${eventNames[currentEnvironment.type]}: ${Math.ceil(currentEnvironment.timer / 60)}`;
-    } else {
-        eventDisplay.innerText = '';
+    setUiText('bossTimerDisplay', isBossActive ? "BOSS FIGHT!" : `NEXT BOSS: ${secondsToBoss}`);
+    const bossTimerColor = (timeToNextBoss < 180 && !isBossActive) ? '#f00' : '#fff';
+    if (uiCache.bossTimerColor !== bossTimerColor) {
+        uiCache.bossTimerColor = bossTimerColor;
+        document.getElementById('bossTimerDisplay').style.color = bossTimerColor;
     }
+    let eventText = '';
+    if (pendingEnvironment) {
+        eventText = `WARNING: ${environmentNames[pendingEnvironment.type]} IN ${Math.ceil(pendingEnvironment.timer / 60)}`;
+    } else if (currentEnvironment) {
+        eventText = `${environmentNames[currentEnvironment.type]}: ${Math.ceil(currentEnvironment.timer / 60)}`;
+    } else if (formationNoticeTimer > 0) {
+        eventText = formationNotice;
+    }
+    setUiText('eventDisplay', eventText);
+}
+
+function updateStartMenuRecords() {
+    const el = document.getElementById('bestDisplay');
+    if (!el) return;
+    el.innerText = records.highScore > 0
+        ? `BEST: ${records.highScore} / LONGEST: ${formatRunTime(records.longestSurvivalFrames)} / TOTAL BOSS: ${records.totalBossDefeated}`
+        : '';
 }
 
 // --- 音量管理 ---
@@ -1952,6 +2478,9 @@ function updateVolume(volume, muted) {
     bgmVolume = volume;
     bgm.volume = bgmVolume;
     bgm.muted = muted;
+    settings.volume = volume;
+    settings.muted = muted;
+    saveGameData();
 
     // UIの更新
     volumeSlider.value = bgmVolume;
@@ -1971,8 +2500,30 @@ muteButton.addEventListener('click', () => {
     updateVolume(bgmVolume, !bgm.muted);
 });
 
-// 初期UI状態を設定
-updateVolume(parseFloat(volumeSlider.value), false);
+// 保存済み設定を復元して初期UI状態を設定
+(function applySavedSettings() {
+    const bgmSelect = document.getElementById('bgmSelect');
+    if (settings.bgm && [...bgmSelect.options].some(o => o.value === settings.bgm)) {
+        bgmSelect.value = settings.bgm;
+    }
+    bgmSelect.addEventListener('change', () => {
+        settings.bgm = bgmSelect.value;
+        saveGameData();
+    });
+    document.querySelectorAll('.effectSelect').forEach(sel => {
+        const key = sel.dataset.effect;
+        if (settings[key] !== undefined) sel.value = String(settings[key]);
+        sel.addEventListener('change', () => {
+            settings[key] = parseFloat(sel.value);
+            // スタート／ポーズ両方のセレクトを同期
+            document.querySelectorAll(`.effectSelect[data-effect="${key}"]`)
+                .forEach(other => { other.value = sel.value; });
+            saveGameData();
+        });
+    });
+    updateStartMenuRecords();
+})();
+updateVolume(bgmVolume, !!settings.muted);
 
 window.addEventListener('load', () => {
     const params = new URLSearchParams(window.location.search);

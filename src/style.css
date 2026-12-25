@@ -12,6 +12,8 @@
         }
         #gameContainer {
             position: relative;
+            width: min(100vw, calc(100vh * 0.75), 600px);
+            aspect-ratio: 3 / 4;
             /* 通常時は青っぽく、ボス戦時は白っぽく光らせるための変数 */
             --glow-color: rgba(0, 255, 255, 0.2);
             box-shadow: 0 0 20px var(--glow-color);
@@ -21,8 +23,8 @@
             background-color: #000;
             image-rendering: pixelated;
             width: 100%;
-            height: 100vh;
-            max-width: 600px;
+            height: 100%;
+            aspect-ratio: 3 / 4;
             display: block;
             /* ボス戦時に背景色を変えるためのトランジション */
             transition: background-color 0.5s;
@@ -35,6 +37,13 @@
             display: flex; flex-direction: column; justify-content: space-between;
             padding: 10px; box-sizing: border-box;
         }
+        .build-display {
+            width: 88%; max-width: 420px; font-size: 10px; color: #ccc;
+            line-height: 1.5; text-align: center; margin-bottom: 10px;
+            border: 1px solid #444; background: rgba(255,255,255,0.04);
+            padding: 6px; box-sizing: border-box; overflow-wrap: anywhere;
+        }
+        #startMenu, #pauseMenu, #upgradeMenu { overflow-y: auto; padding: 16px 0; box-sizing: border-box; touch-action: pan-y; }
         .stat { font-size: 14px; text-shadow: 1px 1px 0 #000; font-weight: bold; }
         #topStats {
             display: flex;
