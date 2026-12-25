@@ -69,6 +69,170 @@ function saveGameData() {
 loadSaveData();
 bgmVolume = typeof settings.volume === 'number' ? settings.volume : 0.5;
 
+// --- ランキング（Firebase Realtime Database、無料Sparkプラン） ---
+// SDKが読めない・接続できない場合はランキングを出さないだけで、ゲームはそのまま動く。
+const FIREBASE_CONFIG = {
+    apiKey: "AIzaSyCjr3RT7q3wjoy5ca6ZFbITTGQJ4d_q-aM",
+    authDomain: "xmax-timer.firebaseapp.com",
+    databaseURL: "https://xmax-timer-default-rtdb.asia-southeast1.firebasedatabase.app",
+    projectId: "xmax-timer",
+    storageBucket: "xmax-timer.firebasestorage.app",
+    messagingSenderId: "245448058244",
+    appId: "1:245448058244:web:b07bc683f3198fe8d869d1"
+};
+const NICKNAME_KEY = 'ipsmm.nickname';
+const SCORE_MAX = 9999999; // 簡易な不正対策としての上限
+let scoresRef = null;
+let rankingEntries = [];
+let bestScoreBeforeRun = 0;      // このランの開始時点の自己最高記録
+let pendingScoreEntry = null;    // 送信待ちの記録 {score, survivalSec, level, boss}
+let submittedScoreThisRun = -1;  // このランで送信済みのスコア
+let submittedEntryKey = null;    // 送信済みエントリのキー（復活後に伸びたら同じ行を更新）
+let scoreSubmitting = false;
+
+function sanitizeNickname(raw) {
+    const name = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+    return [...name].slice(0, 12).join('') || 'NO NAME';
+}
+function validRankingEntry(e) {
+    return !!e && typeof e === 'object'
+        && typeof e.name === 'string' && e.name.trim().length > 0
+        && Number.isFinite(e.score) && e.score >= 0 && e.score <= SCORE_MAX;
+}
+function renderRankingList(el, limit) {
+    if (!el) return;
+    el.textContent = '';
+    if (rankingEntries.length === 0) {
+        el.textContent = 'まだ記録がありません';
+        return;
+    }
+    rankingEntries.slice(0, limit).forEach((entry, i) => {
+        const row = document.createElement('div');
+        row.className = 'ranking-row';
+        const rank = document.createElement('span');
+        rank.className = 'ranking-rank';
+        rank.textContent = (i + 1) + '.';
+        const name = document.createElement('span');
+        name.className = 'ranking-name';
+        name.textContent = sanitizeNickname(entry.name); // textContentなのでHTMLは効かない
+        const scoreEl = document.createElement('span');
+        scoreEl.className = 'ranking-score';
+        scoreEl.textContent = Math.floor(entry.score).toLocaleString('ja-JP');
+        row.append(rank, name, scoreEl);
+        el.appendChild(row);
+    });
+}
+function renderRankings() {
+    renderRankingList(document.getElementById('rankingList'), 10);
+    renderRankingList(document.getElementById('gameOverRankingList'), 5);
+}
+function hideRankings() {
+    ['rankingBox', 'gameOverRankingBox'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.style.display = 'none';
+    });
+    const form = document.getElementById('scoreSubmit');
+    if (form) form.style.display = 'none';
+}
+function initRanking() {
+    try {
+        if (typeof firebase === 'undefined' || !firebase.initializeApp || !firebase.database) return;
+        if (!firebase.apps || firebase.apps.length === 0) firebase.initializeApp(FIREBASE_CONFIG);
+        scoresRef = firebase.database().ref('scores');
+    } catch (e) {
+        scoresRef = null;
+        return;
+    }
+    ['rankingBox', 'gameOverRankingBox'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.style.display = 'block';
+    });
+    // 上位50件を取って、妥当なものだけスコア順に並べ直す
+    const onScores = snapshot => {
+        const entries = [];
+        snapshot.forEach(child => {
+            const value = child.val();
+            if (validRankingEntry(value)) entries.push(value);
+        });
+        entries.sort((a, b) => b.score - a.score);
+        rankingEntries = entries;
+        renderRankings();
+    };
+    const onScoresError = () => {
+        // 読めなければランキング自体を隠す（ゲームは続行）
+        scoresRef = null;
+        hideRankings();
+    };
+    scoresRef.orderByChild('score').limitToLast(50).on('value', onScores, () => {
+        // インデックス未定義等でクエリが使えない場合は全件取得に切り替える
+        scoresRef.on('value', onScores, onScoresError);
+    });
+    const input = document.getElementById('nicknameInput');
+    if (input) {
+        try { input.value = localStorage.getItem(NICKNAME_KEY) || ''; } catch (e) { /* 保存できなくても続行 */ }
+        input.addEventListener('keydown', e => {
+            e.stopPropagation();
+            if (e.key === 'Enter') submitScore();
+        });
+    }
+    const button = document.getElementById('scoreSubmitButton');
+    if (button) button.addEventListener('click', submitScore);
+}
+// ゲームオーバー時に、自己最高記録を更新していたら送信フォームを出す
+function prepareScoreSubmit(survivalFrames) {
+    const form = document.getElementById('scoreSubmit');
+    if (!form) return;
+    const isNewBest = !isTutorialMode && score > bestScoreBeforeRun && score > 0;
+    if (isNewBest) {
+        pendingScoreEntry = {
+            score: Math.min(Math.floor(score), SCORE_MAX),
+            survivalSec: Math.max(0, Math.floor(survivalFrames / 60)),
+            level: Math.max(1, Math.floor(player.level)),
+            boss: Math.max(0, Math.floor(bossDefeatedCount))
+        };
+    }
+    const show = !!scoresRef && isNewBest && pendingScoreEntry
+        && pendingScoreEntry.score > submittedScoreThisRun;
+    form.style.display = show ? 'block' : 'none';
+    if (show) {
+        const status = document.getElementById('scoreSubmitStatus');
+        if (status) status.textContent = '';
+        const button = document.getElementById('scoreSubmitButton');
+        if (button) button.disabled = false;
+    }
+}
+function submitScore() {
+    if (!scoresRef || !pendingScoreEntry || scoreSubmitting) return;
+    if (pendingScoreEntry.score <= submittedScoreThisRun) return;
+    const input = document.getElementById('nicknameInput');
+    const status = document.getElementById('scoreSubmitStatus');
+    const button = document.getElementById('scoreSubmitButton');
+    const nickname = sanitizeNickname(input ? input.value : '');
+    if (input) input.value = nickname === 'NO NAME' ? '' : nickname;
+    try { localStorage.setItem(NICKNAME_KEY, nickname === 'NO NAME' ? '' : nickname); } catch (e) { /* 保存できなくても送信はする */ }
+    const entry = Object.assign({}, pendingScoreEntry, {
+        name: nickname,
+        createdAt: Date.now()
+    });
+    scoreSubmitting = true;
+    if (button) button.disabled = true;
+    if (status) status.textContent = '送信中…';
+    // 復活して記録が伸びた場合は、同じ行を更新して重複させない
+    const ref = submittedEntryKey ? scoresRef.child(submittedEntryKey) : scoresRef.push();
+    ref.set(entry).then(() => {
+        submittedEntryKey = ref.key;
+        submittedScoreThisRun = entry.score;
+        scoreSubmitting = false;
+        if (status) status.textContent = '送信しました';
+        const form = document.getElementById('scoreSubmit');
+        if (form) form.style.display = 'none';
+    }).catch(() => {
+        scoreSubmitting = false;
+        if (button) button.disabled = false;
+        if (status) status.textContent = '送信できませんでした。もう一度お試しください';
+    });
+}
+
 // --- 効果音（Web Audio合成、音源ファイルなし） ---
 let seContext = null;
 function initSe() {
@@ -675,6 +839,10 @@ function resetGameData() {
     pendingLevelUps = 0; pendingBossRewards = 0; bossWarningPlayed = false;
     nextFormationFrame = 60 * 30; formationNotice = ''; formationNoticeTimer = 0;
     newRecordThisRun = false;
+    bestScoreBeforeRun = records.highScore;
+    pendingScoreEntry = null;
+    submittedScoreThisRun = -1;
+    submittedEntryKey = null;
     input.x = canvas.width / 2; input.y = canvas.height - 50;
     clearKeys();
     currentEnvironment = null; pendingEnvironment = null; nextEnvironmentFrame = 60 * 25; meteors = [];
@@ -980,7 +1148,7 @@ function updateGameLogic() {
         gameState = 'gameover';
         document.getElementById('upgradeMenu').style.display = 'none';
         const survivalFrames = frameCount - runStartFrame;
-        newRecordThisRun = score > records.highScore;
+        newRecordThisRun = score > bestScoreBeforeRun;
         records.highScore = Math.max(records.highScore, score);
         records.longestSurvivalFrames = Math.max(records.longestSurvivalFrames, survivalFrames);
         records.maxLevel = Math.max(records.maxLevel, player.level);
@@ -991,6 +1159,7 @@ function updateGameLogic() {
         document.getElementById('finalScoreScore').innerText = "SCORE: " + score;
         document.getElementById('finalScoreBoss').innerText = "BOSS DEFEATED: " + bossDefeatedCount;
         updateFinalResultDetails();
+        prepareScoreSubmit(survivalFrames);
         
         // 復活ボタンの表示制御
         const reviveBtn = document.getElementById('reviveButton');
@@ -2522,6 +2691,7 @@ muteButton.addEventListener('click', () => {
         });
     });
     updateStartMenuRecords();
+    initRanking();
 })();
 updateVolume(bgmVolume, !!settings.muted);
 

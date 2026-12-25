@@ -47,6 +47,10 @@
         </div>
         <p style="color:#aaa; font-size:11px; margin-bottom:10px;">DRAG TO MOVE / AUTO FIRE<br>WATCH OUT FOR CHARGERS!</p>
         <p id="bestDisplay" style="color:#ffeb3b; font-size:11px; margin-bottom:15px;"></p>
+        <div id="rankingBox" class="ranking-box" style="display:none;">
+            <div class="ranking-title">RANKING TOP 10</div>
+            <div id="rankingList" class="ranking-list">読み込み中…</div>
+        </div>
         <div style="margin-bottom: 20px;">
             <label for="bgmSelect" style="color: #aaa; font-size: 12px; margin-right: 10px;">BGM:</label>
             <select id="bgmSelect" style="background: #333; color: white; border: 1px solid #555; padding: 5px;">
@@ -128,6 +132,16 @@
             <p id="finalScoreScore" style="margin-bottom:10px;">SCORE: 0</p>
             <p id="finalScoreBoss" style="color:#aaa; margin-bottom:10px;">BOSS DEFEATED: 0</p>
             <div id="finalResultDetails"></div>
+            <div id="scoreSubmit" style="display:none;">
+                <div style="color:#ffeb3b; font-size:12px; margin-bottom:6px;">最高記録をランキングに送信</div>
+                <input id="nicknameInput" type="text" maxlength="12" placeholder="ニックネーム（12文字まで）" autocomplete="nickname">
+                <button id="scoreSubmitButton" type="button">送信</button>
+                <div id="scoreSubmitStatus" style="font-size:11px; color:#aaa; min-height:14px; margin-top:4px;"></div>
+            </div>
+            <div id="gameOverRankingBox" class="ranking-box" style="display:none;">
+                <div class="ranking-title">RANKING TOP 5</div>
+                <div id="gameOverRankingList" class="ranking-list">読み込み中…</div>
+            </div>
             <button onclick="resetGame()">RESTART</button>
             <br>
             <button id="reviveButton" onclick="showReviveConfirm()" style="display:none; margin-top: 10px; background: #ffeb3b;">REVIVAL</button>
@@ -148,6 +162,8 @@
     </div>
 </div>
 
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
 <script src="src/script.js"></script>
 </body>
 </html>
