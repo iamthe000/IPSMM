@@ -39,19 +39,27 @@
 
     <div id="startMenu" style="display:flex;">
         <h1>INFINITY PIXEL STORM<br>:MONOCHROME MENACE</h1>
-        <div id="commanderSection" style="width: 90%; display: flex; align-items: center; border: 1px solid #0ff; background: rgba(0, 255, 255, 0.05); padding: 10px; margin-bottom: 20px; box-sizing: border-box; box-shadow: 0 0 10px rgba(0, 255, 255, 0.2);">
+        <div id="commanderSection" style="width: 90%; display: flex; align-items: center; border: 1px solid #0ff; background: rgba(0, 255, 255, 0.05); padding: 8px; margin-bottom: 12px; box-sizing: border-box; box-shadow: 0 0 10px rgba(0, 255, 255, 0.2);">
             <canvas id="commanderCanvas" width="60" height="60" style="flex-shrink: 0;"></canvas>
             <div style="flex: 1; margin-left: 10px; font-size: 11px; text-align: left; line-height: 1.4; color: #fff; font-family: 'M PLUS 1 Code';">
                 "Humanity has repelled the unknown threats and expanded into space. Now, we need you to exterminate the aliens lurking there. Take out as many as you can."
             </div>
         </div>
-        <p style="color:#aaa; font-size:11px; margin-bottom:10px;">DRAG TO MOVE / AUTO FIRE<br>WATCH OUT FOR CHARGERS!</p>
-        <p id="bestDisplay" style="color:#ffeb3b; font-size:11px; margin-bottom:15px;"></p>
+        <p style="color:#aaa; font-size:11px; margin:0 0 8px;">DRAG TO MOVE / AUTO FIRE<br>WATCH OUT FOR CHARGERS!</p>
+        <p id="bestDisplay" style="color:#ffeb3b; font-size:11px; margin:0 0 8px;"></p>
+        <div id="bestSubmit" class="score-submit" style="display:none;">
+            <div id="bestSubmitLabel" style="color:#ffeb3b; font-size:12px; margin-bottom:6px;">自己ベストをランキングに送信</div>
+            <div id="bestSubmitForm">
+                <input id="bestNicknameInput" type="text" maxlength="12" placeholder="ニックネーム（12文字まで）" autocomplete="nickname">
+                <button id="bestSubmitButton" type="button">送信</button>
+            </div>
+            <div id="bestSubmitStatus" style="font-size:11px; color:#aaa; min-height:14px; margin-top:4px;"></div>
+        </div>
         <div id="rankingBox" class="ranking-box" style="display:none;">
             <div class="ranking-title">RANKING TOP 10</div>
             <div id="rankingList" class="ranking-list">読み込み中…</div>
         </div>
-        <div style="margin-bottom: 20px;">
+        <div class="menu-row">
             <label for="bgmSelect" style="color: #aaa; font-size: 12px; margin-right: 10px;">BGM:</label>
             <select id="bgmSelect" style="background: #333; color: white; border: 1px solid #555; padding: 5px;">
                 <option value="bgm1.mp3">あの先へ行こうか</option>
@@ -60,33 +68,31 @@
                 <option value="requiem.oga">Requiem</option>
             </select>
         </div>
-        <div style="margin-bottom: 20px; width: 80%; text-align: center;">
+        <div class="menu-row volume-row">
             <label for="volumeSlider" style="color: #aaa; font-size: 12px; margin-right: 10px;">VOLUME:</label>
             <input type="range" id="volumeSlider" min="0" max="1" step="0.01" value="0.5" style="vertical-align: middle;">
             <span id="volumeValue" style="color: #aaa; font-size: 12px;">50%</span>
             <button id="muteButton" style="padding: 5px 10px; font-size: 12px; vertical-align: middle; margin-left: 10px;">MUTE</button>
         </div>
 
-        <div style="margin-bottom: 15px; font-size: 11px; color: #aaa; text-align: center;">
+        <div class="menu-row effects-row">
             EFFECTS
-            <label style="margin-left:8px;">SHAKE
+            <label>SHAKE
                 <select class="effectSelect" data-effect="shake" style="background:#333; color:#fff; border:1px solid #555;">
                     <option value="0">OFF</option><option value="0.5">LOW</option><option value="1" selected>FULL</option>
                 </select></label>
-            <label style="margin-left:8px;">INVERT
+            <label>INVERT
                 <select class="effectSelect" data-effect="invert" style="background:#333; color:#fff; border:1px solid #555;">
                     <option value="0">OFF</option><option value="0.5">LOW</option><option value="1" selected>FULL</option>
                 </select></label>
-            <label style="margin-left:8px;">FLASH
+            <label>FLASH
                 <select class="effectSelect" data-effect="flash" style="background:#333; color:#fff; border:1px solid #555;">
                     <option value="0">OFF</option><option value="0.5">LOW</option><option value="1" selected>FULL</option>
                 </select></label>
         </div>
-        <button onclick="startGame()">START MISSION</button>
-        <br>
-        <button onclick="location.href='tutorial.html'">TUTORIAL</button>
-        <br>
-        <button onclick="location.href='credit.html'">CREDIT</button>
+        <button class="menu-button" onclick="startGame()">START MISSION</button>
+        <button class="menu-button" onclick="location.href='tutorial.html'">TUTORIAL</button>
+        <button class="menu-button" onclick="location.href='credit.html'">CREDIT</button>
     </div>
 
 
@@ -132,8 +138,8 @@
             <p id="finalScoreScore" style="margin-bottom:10px;">SCORE: 0</p>
             <p id="finalScoreBoss" style="color:#aaa; margin-bottom:10px;">BOSS DEFEATED: 0</p>
             <div id="finalResultDetails"></div>
-            <div id="scoreSubmit" style="display:none;">
-                <div style="color:#ffeb3b; font-size:12px; margin-bottom:6px;">最高記録をランキングに送信</div>
+            <div id="scoreSubmit" class="score-submit" style="display:none;">
+                <div style="color:#ffeb3b; font-size:12px; margin-bottom:6px;">記録をランキングに送信</div>
                 <input id="nicknameInput" type="text" maxlength="12" placeholder="ニックネーム（12文字まで）" autocomplete="nickname">
                 <button id="scoreSubmitButton" type="button">送信</button>
                 <div id="scoreSubmitStatus" style="font-size:11px; color:#aaa; min-height:14px; margin-top:4px;"></div>
@@ -142,11 +148,9 @@
                 <div class="ranking-title">RANKING TOP 5</div>
                 <div id="gameOverRankingList" class="ranking-list">読み込み中…</div>
             </div>
-            <button onclick="resetGame()">RESTART</button>
-            <br>
-            <button id="reviveButton" onclick="showReviveConfirm()" style="display:none; margin-top: 10px; background: #ffeb3b;">REVIVAL</button>
-            <br>
-            <button onclick="location.href='music.html'">SOUND ROOM</button>
+            <button class="menu-button" onclick="resetGame()">RESTART</button>
+            <button class="menu-button" id="reviveButton" onclick="showReviveConfirm()" style="display:none; background: #ffeb3b;">REVIVAL</button>
+            <button class="menu-button" onclick="location.href='music.html'">SOUND ROOM</button>
         </div>
         <div id="reviveConfirm" style="display:none; text-align:center; padding: 20px;">
             <h2 style="color:#ffeb3b">REVIVAL?</h2>
