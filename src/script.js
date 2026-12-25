@@ -81,6 +81,7 @@ const FIREBASE_CONFIG = {
     appId: "1:245448058244:web:b07bc683f3198fe8d869d1"
 };
 const NICKNAME_KEY = 'ipsmm.nickname';
+const SUBMITTED_BEST_KEY = 'ipsmm.submittedBest'; // {score, key} 自己ベスト送信済み記録
 const SCORE_MAX = 9999999; // 簡易な不正対策としての上限
 let scoresRef = null;
 let rankingEntries = [];
@@ -133,6 +134,8 @@ function hideRankings() {
     });
     const form = document.getElementById('scoreSubmit');
     if (form) form.style.display = 'none';
+    const bestForm = document.getElementById('bestSubmit');
+    if (bestForm) bestForm.style.display = 'none';
 }
 function initRanking() {
     try {
@@ -167,23 +170,112 @@ function initRanking() {
         // インデックス未定義等でクエリが使えない場合は全件取得に切り替える
         scoresRef.on('value', onScores, onScoresError);
     });
-    const input = document.getElementById('nicknameInput');
-    if (input) {
-        try { input.value = localStorage.getItem(NICKNAME_KEY) || ''; } catch (e) { /* 保存できなくても続行 */ }
+    let savedNickname = '';
+    try { savedNickname = localStorage.getItem(NICKNAME_KEY) || ''; } catch (e) { /* 保存できなくても続行 */ }
+    [['nicknameInput', submitScore], ['bestNicknameInput', submitBestScore]].forEach(([id, onEnter]) => {
+        const input = document.getElementById(id);
+        if (!input) return;
+        input.value = savedNickname;
         input.addEventListener('keydown', e => {
             e.stopPropagation();
-            if (e.key === 'Enter') submitScore();
+            if (e.key === 'Enter') onEnter();
         });
-    }
+    });
     const button = document.getElementById('scoreSubmitButton');
     if (button) button.addEventListener('click', submitScore);
+    const bestButton = document.getElementById('bestSubmitButton');
+    if (bestButton) bestButton.addEventListener('click', submitBestScore);
+    updateBestSubmit();
 }
-// ゲームオーバー時に、自己最高記録を更新していたら送信フォームを出す
+// ニックネームを保存し、ホーム／ゲームオーバー両方の入力欄に反映する
+function saveNickname(nickname) {
+    const value = nickname === 'NO NAME' ? '' : nickname;
+    try { localStorage.setItem(NICKNAME_KEY, value); } catch (e) { /* 保存できなくても送信はする */ }
+    ['nicknameInput', 'bestNicknameInput'].forEach(id => {
+        const input = document.getElementById(id);
+        if (input) input.value = value;
+    });
+}
+function loadSubmittedBest() {
+    try {
+        const data = JSON.parse(localStorage.getItem(SUBMITTED_BEST_KEY) || 'null');
+        if (data && Number.isFinite(data.score)) {
+            return { score: data.score, key: typeof data.key === 'string' ? data.key : null };
+        }
+    } catch (e) { /* 壊れていれば未送信として扱う */ }
+    return { score: 0, key: null };
+}
+function saveSubmittedBest(scoreValue, key) {
+    try {
+        localStorage.setItem(SUBMITTED_BEST_KEY, JSON.stringify({ score: scoreValue, key: key || null }));
+    } catch (e) { /* 保存できなくても送信自体は完了している */ }
+}
+// ホーム画面の自己ベスト送信フォームの表示を更新する。
+// 自己ベストが無い／ランキングに接続できないときは出さない。
+// 送信済みと同じスコアならフォームの代わりに「送信済み」と出す（重複送信防止）。
+function updateBestSubmit() {
+    const box = document.getElementById('bestSubmit');
+    if (!box) return;
+    const best = Math.min(Math.floor(records.highScore) || 0, SCORE_MAX);
+    if (!scoresRef || best <= 0) {
+        box.style.display = 'none';
+        return;
+    }
+    box.style.display = 'block';
+    const label = document.getElementById('bestSubmitLabel');
+    if (label) label.textContent = `自己ベスト ${best.toLocaleString('ja-JP')} をランキングに送信`;
+    const submitted = loadSubmittedBest();
+    const alreadySubmitted = submitted.score >= best;
+    const form = document.getElementById('bestSubmitForm');
+    if (form) form.style.display = alreadySubmitted ? 'none' : 'block';
+    const status = document.getElementById('bestSubmitStatus');
+    if (status && alreadySubmitted) status.textContent = '送信済みです';
+    const button = document.getElementById('bestSubmitButton');
+    if (button) button.disabled = alreadySubmitted || scoreSubmitting;
+}
+function submitBestScore() {
+    if (!scoresRef || scoreSubmitting) return;
+    const best = Math.min(Math.floor(records.highScore) || 0, SCORE_MAX);
+    if (best <= 0) return;
+    const submitted = loadSubmittedBest();
+    if (submitted.score >= best) { updateBestSubmit(); return; }
+    const input = document.getElementById('bestNicknameInput');
+    const status = document.getElementById('bestSubmitStatus');
+    const button = document.getElementById('bestSubmitButton');
+    const nickname = sanitizeNickname(input ? input.value : '');
+    saveNickname(nickname);
+    // 生存時間・レベル・ボス数は保存済みの自己記録（各項目のベスト）を使う
+    const entry = {
+        name: nickname,
+        score: best,
+        survivalSec: Math.max(0, Math.floor((records.longestSurvivalFrames || 0) / 60)),
+        level: Math.max(1, Math.floor(records.maxLevel) || 1),
+        boss: Math.max(0, Math.floor(records.totalBossDefeated) || 0),
+        createdAt: Date.now()
+    };
+    scoreSubmitting = true;
+    if (button) button.disabled = true;
+    if (status) status.textContent = '送信中…';
+    // 以前に送った自己ベストの行があれば、同じ行を更新して重複させない
+    const ref = submitted.key ? scoresRef.child(submitted.key) : scoresRef.push();
+    ref.set(entry).then(() => {
+        saveSubmittedBest(entry.score, ref.key);
+        scoreSubmitting = false;
+        if (status) status.textContent = '送信しました';
+        updateBestSubmit();
+    }).catch(() => {
+        scoreSubmitting = false;
+        if (button) button.disabled = false;
+        if (status) status.textContent = '送信できませんでした。もう一度お試しください';
+    });
+}
+// ゲームオーバー時に送信フォームを出す（自己最高記録の更新でなくてもよい）。
+// NEW RECORD表示は自己ベスト更新時のみ（gameover処理側）。
 function prepareScoreSubmit(survivalFrames) {
     const form = document.getElementById('scoreSubmit');
     if (!form) return;
-    const isNewBest = !isTutorialMode && score > bestScoreBeforeRun && score > 0;
-    if (isNewBest) {
+    const canSubmit = !isTutorialMode && score > 0;
+    if (canSubmit) {
         pendingScoreEntry = {
             score: Math.min(Math.floor(score), SCORE_MAX),
             survivalSec: Math.max(0, Math.floor(survivalFrames / 60)),
@@ -191,7 +283,10 @@ function prepareScoreSubmit(survivalFrames) {
             boss: Math.max(0, Math.floor(bossDefeatedCount))
         };
     }
-    const show = !!scoresRef && isNewBest && pendingScoreEntry
+    // 同じランで送信済みのスコア以下なら出さない（重複送信防止）。
+    // 復活して記録が伸びた場合は pendingScoreEntry が上回るので再び出て、
+    // submitScore側で同じ行（submittedEntryKey）を更新する。
+    const show = !!scoresRef && canSubmit && pendingScoreEntry
         && pendingScoreEntry.score > submittedScoreThisRun;
     form.style.display = show ? 'block' : 'none';
     if (show) {
@@ -208,8 +303,7 @@ function submitScore() {
     const status = document.getElementById('scoreSubmitStatus');
     const button = document.getElementById('scoreSubmitButton');
     const nickname = sanitizeNickname(input ? input.value : '');
-    if (input) input.value = nickname === 'NO NAME' ? '' : nickname;
-    try { localStorage.setItem(NICKNAME_KEY, nickname === 'NO NAME' ? '' : nickname); } catch (e) { /* 保存できなくても送信はする */ }
+    saveNickname(nickname);
     const entry = Object.assign({}, pendingScoreEntry, {
         name: nickname,
         createdAt: Date.now()
@@ -222,6 +316,11 @@ function submitScore() {
     ref.set(entry).then(() => {
         submittedEntryKey = ref.key;
         submittedScoreThisRun = entry.score;
+        // 自己ベストそのものを送った場合は、ホーム画面から重複送信させない
+        if (entry.score >= Math.floor(records.highScore)) {
+            saveSubmittedBest(entry.score, ref.key);
+            updateBestSubmit();
+        }
         scoreSubmitting = false;
         if (status) status.textContent = '送信しました';
         const form = document.getElementById('scoreSubmit');
@@ -659,8 +758,10 @@ window.addEventListener('mousemove', e => { if(gameState === 'playing') updateIn
 // 指の真下に自機が来ないので隠れないし、タッチした瞬間に跳ばない。
 let touchAnchor = null;
 window.addEventListener('touchmove', e => {
+    // メニュー表示中はスクロールを止めない（止めるとスマホで下が見えない）
+    if (gameState !== 'playing') return;
     e.preventDefault();
-    if (gameState !== 'playing' || !touchAnchor) return;
+    if (!touchAnchor) return;
     const rect = canvas.getBoundingClientRect();
     const t = e.touches[0];
     input.x = touchAnchor.inputX + (t.clientX - touchAnchor.clientX) * (canvas.width / rect.width);
@@ -733,6 +834,7 @@ window.addEventListener('mousedown', e => {
 window.addEventListener('touchstart', e => {
     const t = e.touches[0];
     initSe();
+    if (gameState !== 'playing') { touchAnchor = null; return; }
     touchAnchor = { clientX: t.clientX, clientY: t.clientY, inputX: input.x, inputY: input.y };
     handleTap(t.clientX, t.clientY);
 });
@@ -2635,6 +2737,7 @@ function updateStartMenuRecords() {
     el.innerText = records.highScore > 0
         ? `BEST: ${records.highScore} / LONGEST: ${formatRunTime(records.longestSurvivalFrames)} / TOTAL BOSS: ${records.totalBossDefeated}`
         : '';
+    updateBestSubmit();
 }
 
 // --- 音量管理 ---

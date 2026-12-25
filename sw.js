@@ -1,6 +1,6 @@
 // Bump the version suffix whenever the cached files change,
 // so old caches are dropped on activate.
-var CACHE_NAME = 'ipsmm-v4';
+var CACHE_NAME = 'ipsmm-v6';
 // Relative to this service worker's scope, so it works both at
 // https://iamthe000.github.io/IPSMM/ and anywhere else.
 // Only the app shell is precached; audio (about 20MB of BGM) is
