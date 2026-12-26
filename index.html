@@ -30,6 +30,7 @@
                 <div class="stat" id="hpDisplay">HP: 100/100</div>
                 <div class="stat" id="levelDisplay">LV: 1 (0%)</div>
                 <div class="stat" id="critDisplay">CRIT: 5% (x1.5)</div>
+                <div class="stat" id="stormDisplay"></div>
             </div>
             <button id="pauseButton" style="padding: 5px 10px; font-size: 12px; pointer-events: auto;" onclick="togglePause()">PAUSE</button>
         </div>
@@ -50,8 +51,14 @@
             <div id="bestSubmitStatus" style="font-size:11px; color:#aaa; min-height:14px; margin-top:4px;"></div>
         </div>
         <div id="rankingBox" class="ranking-box" style="display:none;">
-            <div class="ranking-title">RANKING TOP 10</div>
+            <div class="ranking-title" id="rankingTitle">RANKING</div>
+            <div class="ranking-tabs">
+                <button type="button" class="ranking-tab" data-ranking="season">今月</button>
+                <button type="button" class="ranking-tab" data-ranking="hall">殿堂</button>
+                <button type="button" class="ranking-tab" data-ranking="timeAttack">10分TA</button>
+            </div>
             <div id="rankingList" class="ranking-list">読み込み中…</div>
+            <div id="rankingGap" class="ranking-gap"></div>
         </div>
         <div class="menu-row">
             <label for="bgmSelect" style="color: #aaa; font-size: 12px; margin-right: 10px;">BGM:</label>
@@ -84,6 +91,11 @@
                     <option value="0">OFF</option><option value="0.5">LOW</option><option value="1" selected>FULL</option>
                 </select></label>
         </div>
+        <div class="menu-row mode-row">
+            <button type="button" class="mode-button" id="modeNormalButton" onclick="setRunMode('normal')">通常モード</button>
+            <button type="button" class="mode-button" id="modeTimeAttackButton" onclick="setRunMode('timeAttack')">10分タイムアタック</button>
+        </div>
+        <button class="menu-button" id="continueButton" onclick="continueRun()" style="display:none; background:#ffeb3b;">続きから</button>
         <button class="menu-button" onclick="startGame()">START MISSION</button>
         <button class="menu-button" onclick="location.href='tutorial.html'">TUTORIAL</button>
         <button class="menu-button" onclick="location.href='credit.html'">CREDIT</button>
@@ -123,6 +135,8 @@
         <button onclick="resumeGame()">RESUME</button>
         <br>
         <button onclick="resetGame()">RESTART</button>
+        <br>
+        <button onclick="suspendRunToHome()" style="background:#555; color:#ccc;">中断してホームへ</button>
     </div>
 
     <div id="gameOverMenu">
@@ -139,8 +153,14 @@
                 <div id="scoreSubmitStatus" style="font-size:11px; color:#aaa; min-height:14px; margin-top:4px;"></div>
             </div>
             <div id="gameOverRankingBox" class="ranking-box" style="display:none;">
-                <div class="ranking-title">RANKING TOP 5</div>
+                <div class="ranking-title" id="gameOverRankingTitle">RANKING</div>
+                <div class="ranking-tabs">
+                    <button type="button" class="ranking-tab" data-ranking="season">今月</button>
+                    <button type="button" class="ranking-tab" data-ranking="hall">殿堂</button>
+                    <button type="button" class="ranking-tab" data-ranking="timeAttack">10分TA</button>
+                </div>
                 <div id="gameOverRankingList" class="ranking-list">読み込み中…</div>
+                <div id="gameOverRankingGap" class="ranking-gap"></div>
             </div>
             <button class="menu-button" onclick="resetGame()">RESTART</button>
             <button class="menu-button" id="reviveButton" onclick="showReviveConfirm()" style="display:none; background: #ffeb3b;">REVIVAL</button>

@@ -221,3 +221,20 @@
             .score-submit { margin-bottom: 10px; }
             #finalResultDetails { margin-bottom: 12px; }
         }
+        .ranking-tabs { display: flex; gap: 6px; justify-content: center; margin-bottom: 6px; }
+        .ranking-tab {
+            padding: 4px 10px; font-size: 11px; background: #222; color: #aaa;
+            border: 1px solid #555; cursor: pointer; font-family: inherit;
+        }
+        .ranking-tab.active { background: #0ff; color: #000; font-weight: bold; }
+        .ranking-gap { text-align: center; color: #ffeb3b; font-size: 11px; margin-top: 6px; min-height: 14px; }
+        .ranking-row.own { background: rgba(255, 235, 59, 0.14); }
+        .ranking-main { display: flex; gap: 8px; width: 100%; }
+        .ranking-sub { font-size: 9px; color: #888; padding: 0 0 3px 36px; overflow-wrap: anywhere; }
+        .ranking-row { flex-direction: column; gap: 0; }
+        .mode-row { display: flex; gap: 6px; justify-content: center; width: 94%; }
+        .mode-button {
+            padding: 8px 12px; font-size: 12px; background: #222; color: #aaa;
+            border: 1px solid #555; cursor: pointer; font-family: inherit;
+        }
+        .mode-button.active { background: #0ff; color: #000; font-weight: bold; }
