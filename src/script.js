@@ -49,7 +49,7 @@ const rerollCost = 8; // シャード
 
 // --- 記録と設定の保存（localStorage） ---
 const SAVE_KEY = 'ipsmm.save.v1';
-let records = { highScore: 0, longestSurvivalFrames: 0, totalBossDefeated: 0, maxLevel: 1 };
+let records = { highScore: 0, longestSurvivalFrames: 0, totalBossDefeated: 0, maxLevel: 1, timeAttackBest: 0, bestBuild: '' };
 let settings = { bgm: null, volume: 0.5, muted: false, shake: 1, invert: 1, flash: 1 };
 let newRecordThisRun = false;
 function loadSaveData() {
@@ -95,10 +95,58 @@ const ENEMY_BULLET_SPEED_PER_POWER = 0.03;
 const ENEMY_BULLET_SPEED_MAX = 1.8;   // 弾速は最大1.8倍
 function enemyBulletPressure() {
     const excess = Math.max(0, calculatePlayerPowerLevel() - ENEMY_BULLET_BASE_POWER);
+    // 終盤圧力の上限はSTORM LEVELと呪いで段階的に緩める（頭打ちで終わらなくなるのを防ぐ）
+    const storm = typeof stormLevel === 'function' ? stormLevel() : 1;
+    const curse = typeof curseLevel === 'number' ? curseLevel : 0;
+    const freqMax = Math.min(4.5, ENEMY_BULLET_FREQ_MAX + (storm - 1) * 0.4 + curse * 0.15);
+    const speedMax = Math.min(2.6, ENEMY_BULLET_SPEED_MAX + (storm - 1) * 0.15 + curse * 0.05);
     return {
-        freq: Math.min(ENEMY_BULLET_FREQ_MAX, 1 + excess * ENEMY_BULLET_FREQ_PER_POWER),
-        speed: Math.min(ENEMY_BULLET_SPEED_MAX, 1 + excess * ENEMY_BULLET_SPEED_PER_POWER)
+        freq: Math.min(freqMax, 1 + excess * ENEMY_BULLET_FREQ_PER_POWER),
+        speed: Math.min(speedMax, 1 + excess * ENEMY_BULLET_SPEED_PER_POWER)
     };
+}
+// --- シーズン／モード／リスク報酬の状態 ---
+// Firebaseルールは scores パスのみ読み書き可のため、シーズン・部門は
+// パスではなくエントリの season / mode フィールドで分離する。
+function currentSeasonId(date) {
+    const d = date || new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+}
+let rankingView = 'season';   // 'season'（今月）/ 'hall'（殿堂=歴代）/ 'timeAttack'（10分TA）
+let runMode = 'normal';       // 'normal' / 'timeAttack'
+let runInterrupted = false;   // 中断セーブから再開したランか
+let curseLevel = 0;           // 呪いの段数（敵強化と引き換えにスコア倍率UP）
+let grazeBonus = 0;           // グレイズで貯まるスコア倍率ボーナス（最大+1.0、時間で減衰）
+let grazeCount = 0;
+let lastDamageFrame = 0;      // ノーダメージ継続ボーナス用
+const TIME_ATTACK_FRAMES = 60 * 60 * 10; // 10分
+function setRankingView(view) {
+    rankingView = view;
+    renderRankings();
+}
+function setRunMode(mode) {
+    runMode = mode;
+    updateModeButtons();
+}
+function updateModeButtons() {
+    const n = document.getElementById('modeNormalButton');
+    const t = document.getElementById('modeTimeAttackButton');
+    if (n) n.classList.toggle('active', runMode === 'normal');
+    if (t) t.classList.toggle('active', runMode === 'timeAttack');
+}
+// 送信・表示用のビルド要約（ドクトリン／進化／主要アップグレード）
+function buildSummary() {
+    const doctrine = doctrinePool.find(d => d.id === player.doctrine);
+    const counts = {};
+    player.acquiredUpgrades.forEach(u => { counts[u.name] = (counts[u.name] || 0) + 1; });
+    const top = Object.keys(counts).sort((a, b) => counts[b] - counts[a]).slice(0, 5)
+        .map(n => counts[n] > 1 ? `${n}x${counts[n]}` : n);
+    const parts = [];
+    if (doctrine) parts.push(doctrine.name);
+    const syn = activeSynergyNames();
+    if (syn.length) parts.push(syn.join('+'));
+    if (top.length) parts.push(top.join(' / '));
+    return parts.join(' | ').slice(0, 140);
 }
 let scoresRef = null;
 let rankingEntries = [];
@@ -117,32 +165,110 @@ function validRankingEntry(e) {
         && typeof e.name === 'string' && e.name.trim().length > 0
         && Number.isFinite(e.score) && e.score >= 0 && e.score <= SCORE_MAX;
 }
-function renderRankingList(el, limit) {
-    if (!el) return;
-    el.textContent = '';
-    if (rankingEntries.length === 0) {
-        el.textContent = 'まだ記録がありません';
-        return;
-    }
-    rankingEntries.slice(0, limit).forEach((entry, i) => {
-        const row = document.createElement('div');
-        row.className = 'ranking-row';
-        const rank = document.createElement('span');
-        rank.className = 'ranking-rank';
-        rank.textContent = (i + 1) + '.';
-        const name = document.createElement('span');
-        name.className = 'ranking-name';
-        name.textContent = sanitizeNickname(entry.name); // textContentなのでHTMLは効かない
-        const scoreEl = document.createElement('span');
-        scoreEl.className = 'ranking-score';
-        scoreEl.textContent = formatScore(entry.score);
-        row.append(rank, name, scoreEl);
-        el.appendChild(row);
+function entrySeason(e) {
+    if (typeof e.season === 'string' && /^\d{4}-\d{2}$/.test(e.season)) return e.season;
+    if (Number.isFinite(e.createdAt)) return currentSeasonId(new Date(e.createdAt));
+    return '';
+}
+function entryMode(e) { return e.mode === 'timeAttack' ? 'timeAttack' : 'normal'; }
+// 表示部門で絞り、同じニックネームは最高記録だけ残す
+function filteredRankingEntries() {
+    const season = currentSeasonId();
+    const filtered = rankingEntries.filter(e => {
+        if (rankingView === 'timeAttack') return entryMode(e) === 'timeAttack';
+        if (entryMode(e) !== 'normal') return false;
+        return rankingView === 'hall' || entrySeason(e) === season;
     });
+    const byName = new Map();
+    filtered.forEach(e => {
+        const key = sanitizeNickname(e.name).toLowerCase();
+        if (!byName.has(key) || e.score > byName.get(key).score) byName.set(key, e);
+    });
+    return [...byName.values()].sort((a, b) => b.score - a.score);
+}
+function rankingTitleText() {
+    if (rankingView === 'hall') return '殿堂（歴代）';
+    if (rankingView === 'timeAttack') return '10分タイムアタック';
+    return `今月のランキング（${currentSeasonId()}）`;
+}
+function ownNickname() {
+    try { return sanitizeNickname(localStorage.getItem(NICKNAME_KEY) || ''); }
+    catch (e) { return 'NO NAME'; }
+}
+function isOwnEntry(e) {
+    if (e.key && (e.key === submittedEntryKey || e.key === loadSubmittedBest().key)) return true;
+    const own = ownNickname();
+    return own !== 'NO NAME' && sanitizeNickname(e.name).toLowerCase() === own.toLowerCase();
+}
+function rankingGapText(entries) {
+    const ownBest = entries.filter(isOwnEntry).reduce((m, e) => Math.max(m, e.score), 0);
+    const reference = ownBest || (rankingView === 'timeAttack'
+        ? Math.floor(records.timeAttackBest || 0) : Math.floor(records.highScore || 0));
+    if (!reference || entries.length === 0) return '';
+    const above = entries.filter(e => e.score > reference && !isOwnEntry(e));
+    if (above.length === 0) return '現在1位です';
+    const target = above[above.length - 1];
+    return `次の順位（${sanitizeNickname(target.name)}）まであと ${formatScore(target.score - reference + 1)} 点`;
+}
+function formatEntryDate(e) {
+    if (!Number.isFinite(e.createdAt)) return '';
+    const d = new Date(e.createdAt);
+    return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+}
+function renderRankingList(el, limit, gapEl, titleEl) {
+    if (!el) return;
+    if (titleEl) titleEl.textContent = rankingTitleText() + ' TOP ' + limit;
+    const entries = filteredRankingEntries();
+    el.textContent = '';
+    if (entries.length === 0) {
+        el.textContent = 'まだ記録がありません';
+    } else {
+        entries.slice(0, limit).forEach((entry, i) => {
+            const row = document.createElement('div');
+            row.className = 'ranking-row' + (isOwnEntry(entry) ? ' own' : '');
+            const main = document.createElement('div');
+            main.className = 'ranking-main';
+            const rank = document.createElement('span');
+            rank.className = 'ranking-rank';
+            rank.textContent = (i + 1) + '.';
+            const name = document.createElement('span');
+            name.className = 'ranking-name';
+            name.textContent = sanitizeNickname(entry.name); // textContentなのでHTMLは効かない
+            const scoreEl = document.createElement('span');
+            scoreEl.className = 'ranking-score';
+            scoreEl.textContent = formatScore(entry.score);
+            main.append(rank, name, scoreEl);
+            row.appendChild(main);
+            const subParts = [];
+            if (Number.isFinite(entry.survivalSec)) {
+                const m = Math.floor(entry.survivalSec / 60);
+                subParts.push(`${m}:${String(entry.survivalSec % 60).padStart(2, '0')}`);
+            }
+            if (Number.isFinite(entry.boss)) subParts.push(`BOSS ${entry.boss}`);
+            if (Number.isFinite(entry.level)) subParts.push(`LV ${entry.level}`);
+            const date = formatEntryDate(entry);
+            if (date) subParts.push(date);
+            if (entry.interrupted) subParts.push('中断あり');
+            if (typeof entry.build === 'string' && entry.build) subParts.push(entry.build.slice(0, 140));
+            if (subParts.length) {
+                const sub = document.createElement('div');
+                sub.className = 'ranking-sub';
+                sub.textContent = subParts.join(' / ');
+                row.appendChild(sub);
+            }
+            el.appendChild(row);
+        });
+    }
+    if (gapEl) gapEl.textContent = rankingGapText(entries);
 }
 function renderRankings() {
-    renderRankingList(document.getElementById('rankingList'), 10);
-    renderRankingList(document.getElementById('gameOverRankingList'), 5);
+    document.querySelectorAll('.ranking-tab').forEach(tab => {
+        tab.classList.toggle('active', tab.dataset.ranking === rankingView);
+    });
+    renderRankingList(document.getElementById('rankingList'), 10,
+        document.getElementById('rankingGap'), document.getElementById('rankingTitle'));
+    renderRankingList(document.getElementById('gameOverRankingList'), 5,
+        document.getElementById('gameOverRankingGap'), document.getElementById('gameOverRankingTitle'));
 }
 function hideRankings() {
     ['rankingBox', 'gameOverRankingBox'].forEach(id => {
@@ -172,7 +298,7 @@ function initRanking() {
         const entries = [];
         snapshot.forEach(child => {
             const value = child.val();
-            if (validRankingEntry(value)) entries.push(value);
+            if (validRankingEntry(value)) entries.push(Object.assign({ key: child.key }, value));
         });
         entries.sort((a, b) => b.score - a.score);
         rankingEntries = entries;
@@ -183,7 +309,7 @@ function initRanking() {
         scoresRef = null;
         hideRankings();
     };
-    scoresRef.orderByChild('score').limitToLast(50).on('value', onScores, () => {
+    scoresRef.orderByChild('score').limitToLast(200).on('value', onScores, () => {
         // インデックス未定義等でクエリが使えない場合は全件取得に切り替える
         scoresRef.on('value', onScores, onScoresError);
     });
@@ -198,6 +324,11 @@ function initRanking() {
             if (e.key === 'Enter') onEnter();
         });
     });
+    document.querySelectorAll('.ranking-tab').forEach(tab => {
+        tab.addEventListener('click', () => setRankingView(tab.dataset.ranking));
+    });
+    updateModeButtons();
+    updateContinueButton();
     const button = document.getElementById('scoreSubmitButton');
     if (button) button.addEventListener('click', submitScore);
     const bestButton = document.getElementById('bestSubmitButton');
@@ -268,6 +399,10 @@ function submitBestScore() {
         survivalSec: Math.max(0, Math.floor((records.longestSurvivalFrames || 0) / 60)),
         level: Math.max(1, Math.floor(records.maxLevel) || 1),
         boss: Math.max(0, Math.floor(records.totalBossDefeated) || 0),
+        season: currentSeasonId(),
+        mode: 'normal',
+        build: typeof records.bestBuild === 'string' ? records.bestBuild.slice(0, 140) : '',
+        interrupted: false,
         createdAt: Date.now()
     };
     scoreSubmitting = true;
@@ -297,7 +432,11 @@ function prepareScoreSubmit(survivalFrames) {
             score: Math.min(Math.floor(score), SCORE_MAX),
             survivalSec: Math.max(0, Math.floor(survivalFrames / 60)),
             level: Math.max(1, Math.floor(player.level)),
-            boss: Math.max(0, Math.floor(bossDefeatedCount))
+            boss: Math.max(0, Math.floor(bossDefeatedCount)),
+            season: currentSeasonId(),
+            mode: runMode,
+            build: buildSummary(),
+            interrupted: !!runInterrupted
         };
     }
     // 同じランで送信済みのスコア以下なら出さない（重複送信防止）。
@@ -334,7 +473,7 @@ function submitScore() {
         submittedEntryKey = ref.key;
         submittedScoreThisRun = entry.score;
         // 自己ベストそのものを送った場合は、ホーム画面から重複送信させない
-        if (entry.score >= Math.floor(records.highScore)) {
+        if (entry.mode === 'normal' && entry.score >= Math.floor(records.highScore)) {
             saveSubmittedBest(entry.score, ref.key);
             updateBestSubmit();
         }
@@ -429,7 +568,10 @@ const enemyTypes = {
     sniper: 'SNIPER',
     splitter: 'SPLITTER',
     guardian: 'GUARDIAN',
-    fragment: 'FRAGMENT'
+    fragment: 'FRAGMENT',
+    aegis: 'AEGIS',
+    jammer: 'JAMMER',
+    seeker: 'SEEKER'
 };
 const bossTypes = [
     { id: 'core', name: 'TIMING CORE', color: '#fff' },
@@ -460,8 +602,54 @@ function createRunStats() {
         maxLevel: 1,
         upgradesChosen: 0,
         bossesByType: {},
-        enemiesByType: {}
+        enemiesByType: {},
+        bossScore: 0,      // スコア内訳（ボス由来）
+        mobScore: 0,       // スコア内訳（雑魚由来）
+        maxMultiplier: 1   // 到達した最大スコア倍率
     };
+}
+
+// --- 難易度フェーズ（STORM LEVEL）と終盤オーバードライブ ---
+// 10分（ボス10体）ごとにフェーズが上がり、敵構成とボス間隔が変わる。
+// 目標はラン長20分前後への収束。係数はすべて調整ポイント。
+function elapsedSeconds() { return Math.max(0, (frameCount - runStartFrame) / 60); }
+function stormLevel() {
+    const byTime = Math.floor(elapsedSeconds() / 600);
+    const byBoss = Math.floor(bossDefeatedCount / 10);
+    return 1 + Math.max(byTime, byBoss);
+}
+function overdriveMinutes() { return Math.max(0, elapsedSeconds() / 60 - 30); }
+// 30分以降、敵HPが指数的に伸びる
+function overdriveHpFactor() {
+    return Math.min(24, Math.exp(overdriveMinutes() * 0.09));
+}
+// 回復量の逓減（経過時間＋オーバードライブ）
+function healFactor() {
+    const base = 1 / (1 + elapsedSeconds() / 60 / 25);
+    return Math.max(0.12, base * Math.exp(-overdriveMinutes() * 0.06));
+}
+function healPlayer(amount) {
+    player.hp = Math.min(player.maxHp, player.hp + amount * healFactor());
+}
+// ボス間隔: 60秒 → 45秒 → 30秒
+function bossIntervalFrames() {
+    const storm = stormLevel();
+    return 60 * (storm >= 3 ? 30 : storm === 2 ? 45 : 60);
+}
+// --- スコア倍率（リスク報酬） ---
+// ノーダメージ継続＋グレイズ＋呪いで倍率が付く。短時間の攻めでも競えるように。
+function currentScoreMultiplier() {
+    const noDamageSec = Math.max(0, (frameCount - lastDamageFrame) / 60);
+    const noDamageBonus = Math.min(0.5, noDamageSec / 120);
+    const mult = (1 + curseLevel * 0.25) * (1 + grazeBonus + noDamageBonus);
+    return Math.min(4, mult);
+}
+function addScore(base, isBoss) {
+    const gained = Math.round(base * currentScoreMultiplier());
+    score += gained;
+    if (isBoss) runStats.bossScore += gained; else runStats.mobScore += gained;
+    runStats.maxMultiplier = Math.max(runStats.maxMultiplier, currentScoreMultiplier());
+    return gained;
 }
 
 const input = { x: canvas.width / 2, y: canvas.height - 50 };
@@ -611,7 +799,7 @@ const upgradePool = [
     { name: "BIGGER BULLET", desc: "弾サイズと威力UP", apply: () => { player.bulletSize += 1.5; player.damage *= 1.4; }, sacrifice: () => { player.bulletSize -= 1.5; player.damage /= 1.4; } },
     { name: "WIDE SPREAD", desc: "攻撃範囲が広がる", apply: () => { player.spread += 0.25; player.bulletCount++; }, sacrifice: () => { player.spread -= 0.25; player.bulletCount--; } },
     { name: "PIERCING", desc: "弾が敵を貫通する", apply: () => { player.pierce++; player.damage *= 0.9; }, sacrifice: () => { player.pierce--; player.damage /= 0.9; } },
-    { name: "VIT UP", desc: "最大HP回復＆増加", apply: () => { player.maxHp += 50; player.hp = player.maxHp; }, sacrifice: () => { player.maxHp -= 50; player.hp = Math.min(player.hp, player.maxHp); } },
+    { name: "VIT UP", desc: "最大HP+50＆HP50%回復", apply: () => { player.maxHp += 50; player.hp = Math.min(player.maxHp, player.hp + player.maxHp * 0.5); }, sacrifice: () => { player.maxHp -= 50; player.hp = Math.min(player.hp, player.maxHp); } },
     { name: "CHAOS BEAM", desc: "制御不能な高威力弾", apply: () => { player.damage *= 1.8; player.spread += 0.4; player.bulletCount += 2; }, sacrifice: () => { player.damage /= 1.8; player.spread -= 0.4; player.bulletCount -= 2; } },
     { name: "AGILITY UP", desc: "移動の追従性がUP", apply: () => { player.agility = Math.min(1.0, player.agility + 0.08); }, sacrifice: () => { player.agility -= 0.08; } },
     { name: "BULLET SPEED UP", desc: "弾の速度がUP", apply: () => { player.bulletSpeed += 1.5; }, sacrifice: () => { player.bulletSpeed -= 1.5; } },
@@ -626,7 +814,7 @@ const doctrinePool = [
     { id: 'reflect', name: "REFLECT", desc: "自弾の画面枠での一回反射" },
     { id: 'curve', name: "CURVE", desc: "自弾のカーブ" },
     { id: 'shield', name: "SHIELD", desc: "自機の周りをまわる2つの盾" },
-    { id: 'heal', name: "HEAL", desc: "敵を5体倒したら負のHPの半分を回復" },
+    { id: 'heal', name: "HEAL", desc: "敵を5体倒したら欠損HPの一部を回復（終盤ほど逓減）" },
     { id: 'lastStand', name: "LAST STAND", desc: "HPが低いほど攻撃速度&会心率UP" }
 ];
 const doctrineCost = 15; // シャード
@@ -901,6 +1089,7 @@ window.addEventListener('blur', () => {
 
 function startGame(tutorial = false) {
     document.getElementById('startMenu').style.display = 'none';
+    clearRunSave();
     resetGameData();
     if (tutorial) {
         isTutorialMode = true;
@@ -924,6 +1113,7 @@ function startGame(tutorial = false) {
 function resetGame() {
     document.getElementById('gameOverMenu').style.display = 'none';
     document.getElementById('pauseMenu').style.display = 'none';
+    clearRunSave();
     resetGameData(); // 内部でbgm.pause()が呼ばれる
 
     // BGMを再度選択して再生
@@ -955,6 +1145,7 @@ function resetGameData() {
     player.invincibilityTimer = 0;
     bullets = []; enemies = []; particles = []; xpGems = []; enemyBullets = [];
     score = 0; shards = 0; frameCount = 0; runStartFrame = 0; gameTimeDifficulty = 0;
+    curseLevel = 0; grazeBonus = 0; grazeCount = 0; lastDamageFrame = 0; runInterrupted = false;
     pendingLevelUps = 0; pendingBossRewards = 0; bossWarningPlayed = false;
     nextFormationFrame = 60 * 30; formationNotice = ''; formationNoticeTimer = 0;
     newRecordThisRun = false;
@@ -970,7 +1161,7 @@ function resetGameData() {
     tutorialStep = 0;
     tutorialTimer = 0;
     // ボス関連リセット
-    isBossActive = false; bossDefeatedCount = 0; timeToNextBoss = 60 * 60; bossWarningTimer = 0;
+    isBossActive = false; bossDefeatedCount = 0; timeToNextBoss = bossIntervalFrames(); bossWarningTimer = 0;
     pulseTimer = 0; nextPulseTime = 0;
     resetBossEffects();
     updateUI();
@@ -1039,7 +1230,7 @@ function updateEnvironmentEvent() {
         const dx = player.x - currentEnvironment.x;
         const dy = player.y - currentEnvironment.y;
         if (Math.sqrt(dx * dx + dy * dy) < 28 && everyFrames(20)) {
-            player.hp = Math.min(player.maxHp, player.hp + 2);
+            healPlayer(2);
             createParticles(player.x, player.y, '#0f0', 2);
         }
     } else if (currentEnvironment.type === 'meteor') {
@@ -1190,6 +1381,13 @@ function updateGameLogic() {
         }
     }
     updateEnvironmentEvent();
+    grazeBonus = Math.max(0, grazeBonus - dtScale * 0.0006); // グレイズ倍率はゆっくり減衰
+    if (!isTutorialMode && everyFrames(300)) saveRunState(); // 中断セーブ（5秒ごと）
+    if (runMode === 'timeAttack' && !isTutorialMode
+        && frameCount - runStartFrame >= TIME_ATTACK_FRAMES && player.hp > 0) {
+        finishRun(true);
+        return;
+    }
 
     // Clamp input to screen
     input.x = Math.max(0, Math.min(canvas.width, input.x));
@@ -1240,16 +1438,25 @@ function updateGameLogic() {
         }
         if (timeToNextBoss <= 0) {
             spawnBoss();
+            // STORM LEVEL 3以降はボス2体同時出現を混ぜる
+            if (!isTutorialMode && stormLevel() >= 3 && Math.random() < 0.35) {
+                spawnBoss({ additional: true, xOffset: Math.random() < 0.5 ? -55 : 55 });
+                formationNotice = 'DOUBLE BOSS!';
+                formationNoticeTimer = 60 * 2.5;
+            }
         }
-        // ボスがいない時だけ雑魚スポーン
-        const spawnRate = Math.max(18, 60 - gameTimeDifficulty * 0.6);
+        // ボスがいない時だけ雑魚スポーン。
+        // 出現間隔の下限はSTORM LEVEL・呪い・オーバードライブで段階的に下げる。
+        const spawnFloor = Math.max(7, 18 - (stormLevel() - 1) * 3 - curseLevel - Math.floor(overdriveMinutes() / 5));
+        const spawnRate = Math.max(spawnFloor, 60 - gameTimeDifficulty * 0.6);
         if (everyFrames(Math.floor(spawnRate))) {
             if (!isTutorialMode) spawnEnemy();
         }
-        // 編隊出現（約25〜40秒ごと）
+        // 編隊出現（序盤25〜40秒ごと、フェーズが上がるほど頻繁に）
         if (!isTutorialMode && frameCount >= nextFormationFrame) {
             spawnFormation();
-            nextFormationFrame = frameCount + 60 * (25 + Math.random() * 15);
+            const baseGap = Math.max(12, 25 - (stormLevel() - 1) * 4);
+            nextFormationFrame = frameCount + 60 * (baseGap + Math.random() * 15);
         }
     }
 
@@ -1257,40 +1464,53 @@ function updateGameLogic() {
     updateEntities();
     checkCollisions();
     updateUI();
-    if (gameState === 'playing' && pendingLevelUps === 0 && pendingBossRewards > 0 && player.hp > 0) {
+    if (gameState === 'playing' && !isBossActive && pendingLevelUps === 0 && pendingBossRewards > 0 && player.hp > 0) {
         showBossRewardMenu();
     }
     
     if (player.invincibilityTimer > 0) player.invincibilityTimer -= dtScale;
 
     if (player.hp <= 0 && gameState === 'playing') {
-        gameState = 'gameover';
-        document.getElementById('upgradeMenu').style.display = 'none';
-        const survivalFrames = frameCount - runStartFrame;
+        finishRun(false);
+    }
+}
+
+// ラン終了（死亡／タイムアタック時間切れ共通）
+function finishRun(timeUp) {
+    if (gameState !== 'playing') return;
+    gameState = 'gameover';
+    document.getElementById('upgradeMenu').style.display = 'none';
+    clearRunSave();
+    const survivalFrames = frameCount - runStartFrame;
+    if (runMode === 'timeAttack') {
+        newRecordThisRun = score > (records.timeAttackBest || 0);
+        records.timeAttackBest = Math.max(records.timeAttackBest || 0, score);
+    } else {
         newRecordThisRun = score > bestScoreBeforeRun;
+        if (score >= records.highScore) records.bestBuild = buildSummary();
         records.highScore = Math.max(records.highScore, score);
         records.longestSurvivalFrames = Math.max(records.longestSurvivalFrames, survivalFrames);
         records.maxLevel = Math.max(records.maxLevel, player.level);
-        saveGameData();
-        updateStartMenuRecords();
-        const newRecordEl = document.getElementById('newRecordDisplay');
-        if (newRecordEl) newRecordEl.style.display = newRecordThisRun ? 'block' : 'none';
-        document.getElementById('finalScoreScore').innerText = "SCORE: " + formatScore(score);
-        document.getElementById('finalScoreBoss').innerText = "BOSS DEFEATED: " + bossDefeatedCount;
-        updateFinalResultDetails();
-        prepareScoreSubmit(survivalFrames);
-        
-        // 復活ボタンの表示制御
-        const reviveBtn = document.getElementById('reviveButton');
-        if (player.canRevive && player.acquiredUpgrades.length > 0) {
-            reviveBtn.style.display = 'inline-block';
-        } else {
-            reviveBtn.style.display = 'none';
-        }
-
-        document.getElementById('gameOverMenu').style.display = 'flex';
-        resetBossEffects();
     }
+    saveGameData();
+    updateStartMenuRecords();
+    const newRecordEl = document.getElementById('newRecordDisplay');
+    if (newRecordEl) newRecordEl.style.display = newRecordThisRun ? 'block' : 'none';
+    document.querySelector('#gameOverDefault h1').innerText = timeUp ? 'TIME UP!' : 'GAME OVER';
+    document.getElementById('finalScoreScore').innerText = "SCORE: " + formatScore(score);
+    document.getElementById('finalScoreBoss').innerText = "BOSS DEFEATED: " + bossDefeatedCount;
+    updateFinalResultDetails();
+    // 送信部門に合わせてランキング表示を切り替える
+    setRankingView(runMode === 'timeAttack' ? 'timeAttack' : 'season');
+    prepareScoreSubmit(survivalFrames);
+    const reviveBtn = document.getElementById('reviveButton');
+    if (!timeUp && player.canRevive && player.acquiredUpgrades.length > 0) {
+        reviveBtn.style.display = 'inline-block';
+    } else {
+        reviveBtn.style.display = 'none';
+    }
+    document.getElementById('gameOverMenu').style.display = 'flex';
+    resetBossEffects();
 }
 
 function drawBossBackground() {
@@ -1461,6 +1681,24 @@ function drawGame() {
             ctx.beginPath();
             ctx.arc(e.x, e.y, 38 + Math.sin(frameCount * 0.08) * 2, 0, Math.PI * 2);
             ctx.stroke();
+        }
+        if (e.enemyType === 'aegis' && e.shieldHp > 0) {
+            ctx.strokeStyle = isBossActive ? '#ddd' : '#b39ddb';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(e.x, e.y, e.w * 0.75 + Math.sin(frameCount * 0.1) * 1.5, 0, Math.PI * 2);
+            ctx.stroke();
+        }
+        if (e.enemyType === 'jammer') {
+            ctx.strokeStyle = isBossActive ? '#bbb' : '#ff8a65';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.arc(e.x, e.y, 55 * (1 - Math.max(0, e.jamTimer) / 150 * 0.3), 0, Math.PI * 2);
+            ctx.stroke();
+        }
+        if (e.enemyType === 'seeker') {
+            ctx.fillStyle = isBossActive ? '#fff' : '#f48fb1';
+            ctx.fillRect(e.x - 2, e.y - e.h / 2 - 4, 4, 4);
         }
         if (e.enemyType === 'sniper' && e.aimTimer > 0) {
             ctx.beginPath();
@@ -1640,7 +1878,21 @@ function updateEntities() {
         if (b.y < -50 || b.x < -50 || b.x > canvas.width + 50 || b.y > canvas.height + 50) bullets.splice(i, 1);
     }
     for (let i = enemyBullets.length - 1; i >= 0; i--) {
-        let b = enemyBullets[i]; b.x += b.vx * step; b.y += b.vy * step;
+        let b = enemyBullets[i];
+        if (b.homing && b.homingTimer > 0) {
+            b.homingTimer -= step;
+            const speed = Math.hypot(b.vx, b.vy) || 1;
+            const cur = Math.atan2(b.vy, b.vx);
+            const want = Math.atan2(player.y - b.y, player.x - b.x);
+            let turn = want - cur;
+            while (turn > Math.PI) turn -= Math.PI * 2;
+            while (turn < -Math.PI) turn += Math.PI * 2;
+            const maxTurn = 0.022 * step;
+            const next = cur + Math.max(-maxTurn, Math.min(maxTurn, turn));
+            b.vx = Math.cos(next) * speed;
+            b.vy = Math.sin(next) * speed;
+        }
+        b.x += b.vx * step; b.y += b.vy * step;
         if (b.y > canvas.height + 10 || b.x < -10 || b.x > canvas.width + 10) enemyBullets.splice(i, 1);
     }
 
@@ -1845,6 +2097,36 @@ function updateEntities() {
                 createParticles(e.x, e.y, '#ffeb3b', 4);
                 e.aimTimer = Math.max(30, (95 - gameTimeDifficulty * 2) / bulletPressure.freq);
             }
+        } else if (e.enemyType === 'seeker') {
+            e.y += e.speed * 0.8 * step;
+            e.x += Math.sin(frameCount * 0.04 + e.offset) * e.sway * step;
+            e.aimTimer -= step;
+            if (e.aimTimer <= 0 && e.y > 0 && e.y < canvas.height - 60) {
+                const angle = Math.atan2(player.y - e.y, player.x - e.x);
+                const bulletSpeed = 1.7 * bulletPressure.speed;
+                enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(angle) * bulletSpeed,
+                    vy: Math.sin(angle) * bulletSpeed, homing: true, homingTimer: 150 });
+                createParticles(e.x, e.y, '#f48fb1', 4);
+                e.aimTimer = Math.max(45, 130 / bulletPressure.freq);
+            }
+        } else if (e.enemyType === 'jammer') {
+            e.y += e.speed * 0.7 * step;
+            e.x += Math.sin(frameCount * 0.03 + e.offset) * e.sway * step;
+            e.jamTimer -= step;
+            if (e.jamTimer <= 0) {
+                // 周囲の自弾を消す（火力で押し切れない圧力）
+                let erased = 0;
+                bullets = bullets.filter(b => {
+                    const dx = b.x - e.x, dy = b.y - e.y;
+                    if (dx * dx + dy * dy < 55 * 55) { erased++; return false; }
+                    return true;
+                });
+                if (erased > 0) {
+                    triggerShockwave(e.x, e.y);
+                    createParticles(e.x, e.y, '#ff8a65', 8);
+                }
+                e.jamTimer = 150;
+            }
         } else if (e.enemyType === 'guardian') {
             e.y += e.speed * 0.75 * step;
             e.x += Math.sin(frameCount * 0.035 + e.offset) * e.sway * step;
@@ -1862,7 +2144,8 @@ function updateEntities() {
             // 通常の敵
             e.y += e.speed * step;
             e.x += Math.sin(frameCount * 0.05 + e.offset) * e.sway * step;
-            const effectiveEnemyFireRate = Math.max(20, Math.floor(e.fireRate / slowFactor / bulletPressure.freq));
+            const fireFloor = Math.max(9, 20 - (stormLevel() - 1) * 3 - curseLevel);
+            const effectiveEnemyFireRate = Math.max(fireFloor, Math.floor(e.fireRate / slowFactor / bulletPressure.freq));
             if (everyFrames(effectiveEnemyFireRate) && e.y < canvas.height - 50) {
                 let angle = Math.atan2(player.y - e.y, player.x - e.x);
                 const bulletSpeed = 2 * bulletPressure.speed;
@@ -1908,6 +2191,16 @@ function checkCollisions() {
                 }
                 if (!e.isBoss && e.enemyType !== 'guardian' && isProtectedByGuardian(e)) {
                     finalDamage *= 0.45;
+                }
+                if (e.shieldHp > 0) {
+                    // AEGISのシールドが先にダメージを受ける
+                    const absorbed = Math.min(e.shieldHp, finalDamage);
+                    e.shieldHp -= absorbed;
+                    finalDamage -= absorbed;
+                    if (e.shieldHp <= 0) {
+                        triggerShockwave(e.x, e.y);
+                        createParticles(e.x, e.y, '#b39ddb', 12);
+                    }
                 }
                 e.hp -= finalDamage;
                 if (e.isBoss) addDamageText(e, finalDamage, isCritical);
@@ -2005,6 +2298,21 @@ function checkCollisions() {
     }
     for (let j = enemyBullets.length - 1; j >= 0; j--) {
         const b = enemyBullets[j];
+        // グレイズ: 敵弾をかすめるとスコア倍率が貯まる（1発につき1回）
+        if (!b.grazed && gameState === 'playing') {
+            const gdx = b.x - player.x, gdy = b.y - player.y;
+            const gd2 = gdx * gdx + gdy * gdy;
+            if (gd2 < 20 * 20 && gd2 > 7 * 7) {
+                b.grazed = true;
+                grazeCount++;
+                grazeBonus = Math.min(1, grazeBonus + 0.02);
+                if (grazeCount % 10 === 0) {
+                    particles.push({ x: player.x, y: player.y - 14, vx: 0, vy: -0.8,
+                        life: 0.9, size: 0, baseColor: '#0ff', isText: true,
+                        text: 'GRAZE x' + currentScoreMultiplier().toFixed(2), textColor: '#0ff', fontSize: 10 });
+                }
+            }
+        }
         if (rectIntersect(player.x, player.y, 4, b.x, b.y, 4, 4)) {
             hit = true;
             enemyBullets.splice(j, 1);
@@ -2057,6 +2365,8 @@ function addDamageText(e, amount, isCritical) {
 
 function applyPlayerDamage(amount) {
     if (player.invincibilityTimer > 0) return;
+    lastDamageFrame = frameCount;
+    grazeBonus *= 0.5;
     player.hp -= amount;
     playSe('playerHit');
     runStats.damageTaken += amount;
@@ -2125,24 +2435,28 @@ function calculatePlayerPowerLevel() {
 }
 
 // ボススポーン関数
-function spawnBoss() {
+function spawnBoss(options = {}) {
     isBossActive = true;
     bossWarningPlayed = false;
     setBossEffects(true);
 
-    // 既存の敵と弾を一掃
-    enemies = []; enemyBullets = [];
+    if (!options.additional) {
+        // 既存の敵と弾を一掃
+        enemies = []; enemyBullets = [];
+    }
+    const bossIndex = bossDefeatedCount + (options.additional ? 1 : 0);
 
     const powerLevel = calculatePlayerPowerLevel();
-    const bossInfo = bossTypes[bossDefeatedCount % bossTypes.length];
+    const bossInfo = bossTypes[bossIndex % bossTypes.length];
     // プレイヤーのパワーレベルに基づいてボスを強化
     // 最低限の強さは保証しつつ、青天井に強くなるように調整. 係数を増やしてよりチャレンジングに
-    const hpMultiplier = 1 + (bossDefeatedCount * 0.2) + powerLevel * 0.6;
+    const hpMultiplier = (1 + (bossDefeatedCount * 0.2) + powerLevel * 0.6)
+        * Math.min(12, Math.exp(overdriveMinutes() * 0.05)) * (1 + curseLevel * 0.08);
     const sizeMultiplier = 1 + (bossDefeatedCount * 0.1) + (powerLevel / 10); // 15から10へ
     const attackMultiplier = 1 + (bossDefeatedCount * 0.2) + (powerLevel / 7); // 10から7へ
 
     enemies.push({
-        x: canvas.width / 2, y: -50,
+        x: canvas.width / 2 + (options.xOffset || 0), y: -50,
         w: Math.min(120, 50 * sizeMultiplier), // サイズ上限
         h: Math.min(120, 50 * sizeMultiplier),
         hp: 1500 * hpMultiplier * (bossInfo.id === 'summoner' ? 0.85 : 1),
@@ -2188,7 +2502,8 @@ function spawnBoss() {
 
 function spawnEnemy(overrides = {}) {
     // 難易度は線形ではなく逓減させる（後半に崩壊しないように）
-    const diff = 1 + Math.pow(gameTimeDifficulty, 0.75) * 0.35;
+    const diff = (1 + Math.pow(gameTimeDifficulty, 0.75) * 0.35)
+        * overdriveHpFactor() * (1 + curseLevel * 0.08);
     // 10%の確率で「突撃タイプ（反射神経要素）」をスポーン
     const isCharger = overrides.isCharger !== undefined ? overrides.isCharger
         : Math.random() < Math.min(0.22, 0.1 + (gameTimeDifficulty * 0.002));
@@ -2197,14 +2512,22 @@ function spawnEnemy(overrides = {}) {
         : (!isCharger && Math.random() < 0.03);
     const specialRoll = Math.random();
     let enemyType = isCharger ? 'charger' : 'normal';
+    const storm = stormLevel();
     if (overrides.enemyType) enemyType = overrides.enemyType;
     else if (!isCharger && !isRare && gameTimeDifficulty >= 2) {
-        if (specialRoll < Math.min(0.11, 0.04 + gameTimeDifficulty * 0.004)) {
-            enemyType = 'sniper';
-        } else if (specialRoll < Math.min(0.22, 0.09 + gameTimeDifficulty * 0.006)) {
-            enemyType = 'splitter';
-        } else if (specialRoll < Math.min(0.29, 0.12 + gameTimeDifficulty * 0.005)) {
-            enemyType = 'guardian';
+        // STORM LEVELが上がると質の違う敵が混ざる（シールド持ち／自弾消し／ホーミング）
+        let cursor = 0;
+        const table = [
+            ['sniper', Math.min(0.11, 0.04 + gameTimeDifficulty * 0.004)],
+            ['splitter', Math.min(0.11, 0.05 + gameTimeDifficulty * 0.002)],
+            ['guardian', Math.min(0.07, 0.03 + gameTimeDifficulty * 0.001)],
+            ['aegis', storm >= 2 ? Math.min(0.12, 0.05 + (storm - 2) * 0.02) : 0],
+            ['jammer', storm >= 2 ? Math.min(0.09, 0.04 + (storm - 2) * 0.015) : 0],
+            ['seeker', storm >= 3 ? Math.min(0.12, 0.05 + (storm - 3) * 0.02) : 0]
+        ];
+        for (const [type, prob] of table) {
+            cursor += prob;
+            if (specialRoll < cursor) { enemyType = type; break; }
         }
     }
     
@@ -2230,6 +2553,18 @@ function spawnEnemy(overrides = {}) {
         w = 22; h = 22;
         hp = 45 * diff;
         baseColor = '#00bcd4';
+    } else if (enemyType === 'aegis') {
+        w = 20; h = 20;
+        hp = 22 * diff;
+        baseColor = '#b39ddb';
+    } else if (enemyType === 'jammer') {
+        w = 18; h = 18;
+        hp = 30 * diff;
+        baseColor = '#ff8a65';
+    } else if (enemyType === 'seeker') {
+        w = 16; h = 16;
+        hp = 20 * diff;
+        baseColor = '#f48fb1';
     }
 
     const enemy = {
@@ -2241,13 +2576,15 @@ function spawnEnemy(overrides = {}) {
             : 1 + Math.random() + Math.min(1.5, gameTimeDifficulty * 0.01),
         sway: overrides.sway !== undefined ? overrides.sway : Math.random() * 2,
         offset: Math.random() * 100,
-        fireRate: Math.max(45, 120 - gameTimeDifficulty),
+        fireRate: Math.max(Math.max(24, 45 - (stormLevel() - 1) * 5 - curseLevel * 2), 120 - gameTimeDifficulty),
         baseColor: baseColor,
         enemyType: isRare ? 'rare' : enemyType,
         isCharger: isCharger,
         isRare: isRare,
         chargeTimer: isCharger ? 90 : 0, // 90フレーム(1.5秒)溜める
-        aimTimer: enemyType === 'sniper' ? 70 : 0,
+        aimTimer: enemyType === 'sniper' ? 70 : enemyType === 'seeker' ? 80 : 0,
+        shieldHp: enemyType === 'aegis' ? 30 * diff : 0,
+        jamTimer: enemyType === 'jammer' ? 90 : 0,
         isFragment: false
     };
     enemies.push(enemy);
@@ -2296,8 +2633,7 @@ function killEnemy(e) {
         player.doctrineKillCount++;
         if (player.doctrineKillCount >= 5) {
             player.doctrineKillCount = 0;
-            const healAmount = (player.maxHp - player.hp) / 2;
-            player.hp += healAmount;
+            healPlayer((player.maxHp - player.hp) / 2);
             createParticles(player.x, player.y, '#0f0', 15);
             particles.push({
                 x: player.x, y: player.y - 20,
@@ -2308,13 +2644,16 @@ function killEnemy(e) {
     }
 
     if (e.isBoss) {
-        // ボス撃破時処理
-        isBossActive = false;
+        // ボス撃破時処理（2体同時の場合は残りがいる間ボス戦を続ける）
         bossDefeatedCount++;
         runStats.bossesByType[e.bossType || 'core'] = (runStats.bossesByType[e.bossType || 'core'] || 0) + 1;
-        timeToNextBoss = 60 * 60; // タイマーリセット
-        bossWarningPlayed = false;
-        setBossEffects(false); // 色を戻す
+        const remainingBoss = enemies.some(other => other !== e && other.isBoss && !other.dead);
+        if (!remainingBoss) {
+            isBossActive = false;
+            timeToNextBoss = bossIntervalFrames();
+            bossWarningPlayed = false;
+            setBossEffects(false); // 色を戻す
+        }
         shards += 30;
         records.totalBossDefeated++;
         saveGameData();
@@ -2322,7 +2661,9 @@ function killEnemy(e) {
         if (!isTutorialMode) pendingBossRewards++;
         // 大量のXP
         for(let i=0; i<20; i++) xpGems.push({x: e.x+(Math.random()-0.5)*e.w, y: e.y+(Math.random()-0.5)*e.h, val: 50});
-        score += 5000 * (bossDefeatedCount + 1);
+        // ボススコアは線形化（旧: 撃破数の二乗で長さ競争になっていた）。
+        // 倍率（ノーダメージ／グレイズ／呪い）が腕前側の差になる。
+        addScore(8000 + 2000 * (bossDefeatedCount - 1), true);
         createParticles(e.x, e.y, '#fff', 50); // 派手な爆発
     } else {
         if (e.enemyType === 'splitter' && !e.isFragment) {
@@ -2346,7 +2687,8 @@ function killEnemy(e) {
             triggerShockwave(e.x, e.y);
         }
         createParticles(e.x, e.y, isBossActive ? '#fff' : e.baseColor, 10);
-        score += 100;
+        addScore(e.isRare ? 500 : e.enemyType === 'guardian' || e.enemyType === 'aegis'
+            || e.enemyType === 'jammer' || e.enemyType === 'seeker' ? 250 : 100, false);
         shards += e.isRare ? 8 : e.enemyType === 'guardian' ? 3
             : e.enemyType === 'splitter' ? 2 : e.isFragment ? 0 : 1;
         xpGems.push({ x: e.x, y: e.y, val: 5 + (gameTimeDifficulty * 0.8) });
@@ -2415,11 +2757,17 @@ function updateFinalResultDetails() {
     const defeatedBosses = Object.keys(runStats.bossesByType)
         .map(type => `${bossNames[type] || type}: ${runStats.bossesByType[type]}`)
         .join(' / ') || '-';
+    const survivalMin = Math.max(1 / 60, (frameCount - runStartFrame) / 3600);
     const rows = [
-        ['BEST SCORE', formatScore(records.highScore)],
+        ['MODE', runMode === 'timeAttack' ? '10分タイムアタック' : '通常' + (runInterrupted ? '（中断あり）' : '')],
+        ['BEST SCORE', formatScore(runMode === 'timeAttack' ? (records.timeAttackBest || 0) : records.highScore)],
         ['SURVIVAL', formatRunTime(frameCount - runStartFrame)],
         ['LONGEST', formatRunTime(records.longestSurvivalFrames)],
         ['TOTAL BOSS', records.totalBossDefeated],
+        ['SCORE内訳', `ボス ${formatScore(runStats.bossScore)} / 雑魚 ${formatScore(runStats.mobScore)}`],
+        ['ペース', `${formatScore(score / survivalMin)}点/分 / ボス${(bossDefeatedCount / survivalMin * 10).toFixed(1)}体/10分`],
+        ['最大倍率', 'x' + runStats.maxMultiplier.toFixed(2) + `（グレイズ${grazeCount} / 呪い${curseLevel}）`],
+        ['STORM LEVEL', stormLevel()],
         ['SHARDS LEFT', shards],
         ['SYNERGY', activeSynergyNames().join(' / ') || '-'],
         ['MAX LV', runStats.maxLevel],
@@ -2436,6 +2784,7 @@ function updateFinalResultDetails() {
 
 function showUpgradeMenu() {
     gameState = 'upgrade';
+    saveRunState();
     const menu = document.getElementById('upgradeMenu');
     const container = document.getElementById('cardsContainer');
     container.innerHTML = '';
@@ -2492,6 +2841,7 @@ function showUpgradeMenu() {
 // ボス撃破報酬の3択
 function showBossRewardMenu() {
     gameState = 'upgrade';
+    saveRunState();
     const menu = document.getElementById('upgradeMenu');
     const container = document.getElementById('cardsContainer');
     container.innerHTML = '';
@@ -2502,8 +2852,8 @@ function showBossRewardMenu() {
     document.getElementById('rerollButton').style.display = 'none';
 
     const rewards = [
-        { name: 'FULL REPAIR', desc: 'HPを全回復する',
-          apply: () => { player.hp = player.maxHp; } },
+        { name: 'FULL REPAIR', desc: overdriveMinutes() > 0 ? 'HPを回復する（オーバードライブ中は逓減）' : 'HPを全回復する',
+          apply: () => { healPlayer(player.maxHp - player.hp); } },
         { name: 'SHARD CACHE', desc: 'シャード+40',
           apply: () => { shards += 40; } },
         { name: 'RARE UPGRADE', desc: 'ランダムな強化を2つ得る',
@@ -2527,8 +2877,12 @@ function showBossRewardMenu() {
                 player.doctrineKillCount = 0;
             } });
     }
-    // 4候補から3つ提示
-    const picks = [];
+    // 呪い（リスク報酬）を必ず1枠提示し、残り2枠を通常報酬から選ぶ
+    const picks = [{
+        name: 'CURSE +' + (curseLevel + 1),
+        desc: `敵が強くなる代わりにスコア倍率+25%（現在 x${(1 + curseLevel * 0.25).toFixed(2)}）`,
+        apply: () => { curseLevel++; }
+    }];
     while (picks.length < 3 && rewards.length > 0) {
         picks.push(rewards.splice(Math.floor(Math.random() * rewards.length), 1)[0]);
     }
@@ -2562,10 +2916,18 @@ function confirmRevive() {
         // 万が一スキルがない場合はそのまま復活（基本ありえないがセーフティとして）
         document.getElementById('sacrificeMessage').innerText = "犠牲にするスキルがありませんでした。";
     } else {
-        const idx = Math.floor(Math.random() * player.acquiredUpgrades.length);
-        const sacrificed = player.acquiredUpgrades.splice(idx, 1)[0];
-        sacrificeUpgrade(sacrificed);
-        document.getElementById('sacrificeMessage').innerText = `スキル「${sacrificed.name}」が犠牲になりました。`;
+        // オーバードライブ（30分以降）では犠牲が増える
+        const sacrificeCount = Math.min(player.acquiredUpgrades.length,
+            1 + Math.floor(overdriveMinutes() / 10));
+        const names = [];
+        for (let i = 0; i < sacrificeCount; i++) {
+            const idx = Math.floor(Math.random() * player.acquiredUpgrades.length);
+            const sacrificed = player.acquiredUpgrades.splice(idx, 1)[0];
+            sacrificeUpgrade(sacrificed);
+            names.push(sacrificed.name);
+        }
+        document.getElementById('sacrificeMessage').innerText =
+            `スキル「${names.join('」「')}」が犠牲になりました。`;
     }
 
     document.getElementById('reviveConfirm').style.display = 'none';
@@ -2597,6 +2959,7 @@ function executeRevive() {
 
 function togglePause() {
     if (gameState === 'playing') {
+        saveRunState();
         gameState = 'paused';
         clearKeys();
         bgm.pause();
@@ -2710,7 +3073,7 @@ function updateTutorial() {
         tutorialTimer += dtScale;
         if (tutorialTimer > 180) { // 3 seconds after last step
             isTutorialMode = false;
-            timeToNextBoss = 60 * 60; // Reset boss timer to normal
+            timeToNextBoss = bossIntervalFrames(); // Reset boss timer to normal
             overlay.style.display = 'none';
         }
     }
@@ -2733,9 +3096,19 @@ function updateUI() {
     const critChance = Math.round(player.critChance * 100);
     setUiText('critDisplay', `CRIT: ${critChance}% (x${player.critDamage.toFixed(1)})`);
 
+    setUiText('stormDisplay',
+        `STORM ${stormLevel()} / x${currentScoreMultiplier().toFixed(2)}` +
+        (curseLevel > 0 ? ` / CURSE ${curseLevel}` : '') +
+        (overdriveMinutes() > 0 ? ' / OVERDRIVE' : ''));
     // ボスまでの残り時間を秒で表示
     const secondsToBoss = Math.max(0, Math.ceil(timeToNextBoss / 60));
-    setUiText('bossTimerDisplay', isBossActive ? "BOSS FIGHT!" : `NEXT BOSS: ${secondsToBoss}`);
+    if (runMode === 'timeAttack' && !isTutorialMode) {
+        const remain = Math.max(0, TIME_ATTACK_FRAMES - (frameCount - runStartFrame));
+        setUiText('bossTimerDisplay',
+            `TIME ${formatRunTime(remain)}` + (isBossActive ? ' / BOSS FIGHT!' : ` / NEXT BOSS: ${secondsToBoss}`));
+    } else {
+        setUiText('bossTimerDisplay', isBossActive ? "BOSS FIGHT!" : `NEXT BOSS: ${secondsToBoss}`);
+    }
     const bossTimerColor = (timeToNextBoss < 180 && !isBossActive) ? '#f00' : '#fff';
     if (uiCache.bossTimerColor !== bossTimerColor) {
         uiCache.bossTimerColor = bossTimerColor;
@@ -2752,12 +3125,132 @@ function updateUI() {
     setUiText('eventDisplay', eventText);
 }
 
+// --- 中断セーブ・再開 ---
+// 敵・弾の配置は保存せず、再開時はクリアな画面から（ボス戦中ならボス再出現）。
+// 再開したランはランキングに「中断あり」マークが付く。
+const RUN_SAVE_KEY = 'ipsmm.runSave.v1';
+function saveRunState() {
+    if (isTutorialMode || gameState === 'start' || gameState === 'gameover') return;
+    try {
+        const data = {
+            version: 1,
+            savedAt: Date.now(),
+            runMode, score, shards,
+            frameCount, runStartFrame, gameTimeDifficulty,
+            bossDefeatedCount, timeToNextBoss, isBossActive,
+            curseLevel, grazeBonus, grazeCount,
+            pendingLevelUps, pendingBossRewards,
+            submittedScoreThisRun, submittedEntryKey,
+            runStats,
+            player: {
+                hp: player.hp, maxHp: player.maxHp, level: player.level,
+                xp: player.xp, nextLevelXp: player.nextLevelXp,
+                bulletCount: player.bulletCount, fireRate: player.fireRate,
+                damage: player.damage, bulletSpeed: player.bulletSpeed,
+                bulletSize: player.bulletSize, spread: player.spread,
+                pierce: player.pierce, agility: player.agility,
+                xpGainMultiplier: player.xpGainMultiplier,
+                critChance: player.critChance, critDamage: player.critDamage,
+                doctrine: player.doctrine, doctrineKillCount: player.doctrineKillCount,
+                hasInversionPulse: player.hasInversionPulse,
+                hasExplosionEnlarge: player.hasExplosionEnlarge,
+                reflectCount: player.reflectCount, curveRate: player.curveRate,
+                shieldCount: player.shieldCount, critExplosion: player.critExplosion,
+                stasisPulse: player.stasisPulse, desperateCrit: !!player.desperateCrit,
+                canRevive: player.canRevive,
+                acquiredNames: player.acquiredUpgrades.map(u => u.name)
+            }
+        };
+        localStorage.setItem(RUN_SAVE_KEY, JSON.stringify(data));
+    } catch (e) { /* 保存できなくてもゲームは続行する */ }
+}
+function loadRunSave() {
+    try {
+        const data = JSON.parse(localStorage.getItem(RUN_SAVE_KEY) || 'null');
+        if (data && data.version === 1 && data.player) return data;
+    } catch (e) { /* 壊れていれば無しとして扱う */ }
+    return null;
+}
+function clearRunSave() {
+    try { localStorage.removeItem(RUN_SAVE_KEY); } catch (e) { /* 無視 */ }
+    updateContinueButton();
+}
+function updateContinueButton() {
+    const btn = document.getElementById('continueButton');
+    if (!btn) return;
+    const data = loadRunSave();
+    if (!data) { btn.style.display = 'none'; return; }
+    const sec = Math.max(0, Math.floor(((data.frameCount || 0) - (data.runStartFrame || 0)) / 60));
+    btn.style.display = 'block';
+    btn.innerText = `続きから（${data.runMode === 'timeAttack' ? '10分TA' : '通常'} ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')} / ${formatScore(data.score || 0)}点）`;
+}
+function continueRun() {
+    const data = loadRunSave();
+    if (!data) { updateContinueButton(); return; }
+    document.getElementById('startMenu').style.display = 'none';
+    resetGameData();
+    runMode = data.runMode === 'timeAttack' ? 'timeAttack' : 'normal';
+    updateModeButtons();
+    score = data.score || 0;
+    shards = data.shards || 0;
+    frameCount = data.frameCount || 0;
+    runStartFrame = data.runStartFrame || 0;
+    gameTimeDifficulty = data.gameTimeDifficulty || 0;
+    bossDefeatedCount = data.bossDefeatedCount || 0;
+    timeToNextBoss = data.timeToNextBoss || bossIntervalFrames();
+    curseLevel = data.curseLevel || 0;
+    grazeBonus = data.grazeBonus || 0;
+    grazeCount = data.grazeCount || 0;
+    lastDamageFrame = frameCount;
+    pendingLevelUps = data.pendingLevelUps || 0;
+    pendingBossRewards = data.pendingBossRewards || 0;
+    submittedScoreThisRun = typeof data.submittedScoreThisRun === 'number' ? data.submittedScoreThisRun : -1;
+    submittedEntryKey = data.submittedEntryKey || null;
+    if (data.runStats) runStats = Object.assign(createRunStats(), data.runStats);
+    Object.assign(player, data.player);
+    // 取得済みアップグレードは名前から復元（実変化量は復元できないため
+    // 復活時の犠牲は各アップグレードの sacrifice 定義で戻す）
+    const poolByName = {};
+    upgradePool.concat(evolutionPool).forEach(u => { poolByName[u.name] = u; });
+    player.acquiredUpgrades = (data.player.acquiredNames || [])
+        .filter(name => poolByName[name])
+        .map(name => Object.assign({}, poolByName[name]));
+    player.invincibilityTimer = 180;
+    runInterrupted = true;
+    bestScoreBeforeRun = records.highScore;
+    initSe();
+    const bgmSelect = document.getElementById('bgmSelect');
+    bgm.src = bgmSelect.value;
+    bgm.volume = bgmVolume;
+    playBgm();
+    if (data.isBossActive) spawnBoss();
+    updateUI();
+    if (pendingLevelUps > 0 || pendingBossRewards > 0) {
+        processPendingMenus();
+    } else {
+        gameState = 'playing';
+        loop();
+    }
+}
+function suspendRunToHome() {
+    saveRunState();
+    document.getElementById('pauseMenu').style.display = 'none';
+    document.getElementById('startMenu').style.display = 'flex';
+    bgm.pause();
+    gameState = 'start';
+    updateStartMenuRecords();
+    updateContinueButton();
+}
+
 function updateStartMenuRecords() {
     const el = document.getElementById('bestDisplay');
     if (!el) return;
-    el.innerText = records.highScore > 0
-        ? `BEST: ${formatScore(records.highScore)} / LONGEST: ${formatRunTime(records.longestSurvivalFrames)} / TOTAL BOSS: ${records.totalBossDefeated}`
-        : '';
+    const parts = [];
+    if (records.highScore > 0) {
+        parts.push(`BEST: ${formatScore(records.highScore)} / LONGEST: ${formatRunTime(records.longestSurvivalFrames)} / TOTAL BOSS: ${records.totalBossDefeated}`);
+    }
+    if (records.timeAttackBest > 0) parts.push(`10分TA BEST: ${formatScore(records.timeAttackBest)}`);
+    el.innerText = parts.join(' / ');
     updateBestSubmit();
 }
 
