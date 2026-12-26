@@ -82,7 +82,24 @@ const FIREBASE_CONFIG = {
 };
 const NICKNAME_KEY = 'ipsmm.nickname';
 const SUBMITTED_BEST_KEY = 'ipsmm.submittedBest'; // {score, key} 自己ベスト送信済み記録
-const SCORE_MAX = 9999999; // 簡易な不正対策としての上限
+const SCORE_MAX = 999999999; // 簡易な不正対策としての上限（上手い人が旧上限999万に当たったため引き上げ）
+function formatScore(value) {
+    return Math.floor(value || 0).toLocaleString('ja-JP');
+}
+// 一般敵の弾幕はプレイヤーの強さ（calculatePlayerPowerLevel、初期値約1.6）に比例して濃くなる。
+// 序盤は従来通り、強くなるほど発射頻度と弾速が上がり、上限で止まる。係数は調整ポイント。
+const ENEMY_BULLET_BASE_POWER = 2;    // これ以下の強さでは従来通り
+const ENEMY_BULLET_FREQ_PER_POWER = 0.06;
+const ENEMY_BULLET_FREQ_MAX = 2.5;    // 発射頻度は最大2.5倍
+const ENEMY_BULLET_SPEED_PER_POWER = 0.03;
+const ENEMY_BULLET_SPEED_MAX = 1.8;   // 弾速は最大1.8倍
+function enemyBulletPressure() {
+    const excess = Math.max(0, calculatePlayerPowerLevel() - ENEMY_BULLET_BASE_POWER);
+    return {
+        freq: Math.min(ENEMY_BULLET_FREQ_MAX, 1 + excess * ENEMY_BULLET_FREQ_PER_POWER),
+        speed: Math.min(ENEMY_BULLET_SPEED_MAX, 1 + excess * ENEMY_BULLET_SPEED_PER_POWER)
+    };
+}
 let scoresRef = null;
 let rankingEntries = [];
 let bestScoreBeforeRun = 0;      // このランの開始時点の自己最高記録
@@ -118,7 +135,7 @@ function renderRankingList(el, limit) {
         name.textContent = sanitizeNickname(entry.name); // textContentなのでHTMLは効かない
         const scoreEl = document.createElement('span');
         scoreEl.className = 'ranking-score';
-        scoreEl.textContent = Math.floor(entry.score).toLocaleString('ja-JP');
+        scoreEl.textContent = formatScore(entry.score);
         row.append(rank, name, scoreEl);
         el.appendChild(row);
     });
@@ -223,7 +240,7 @@ function updateBestSubmit() {
     }
     box.style.display = 'block';
     const label = document.getElementById('bestSubmitLabel');
-    if (label) label.textContent = `自己ベスト ${best.toLocaleString('ja-JP')} をランキングに送信`;
+    if (label) label.textContent = `自己ベスト ${formatScore(best)} をランキングに送信`;
     const submitted = loadSubmittedBest();
     const alreadySubmitted = submitted.score >= best;
     const form = document.getElementById('bestSubmitForm');
@@ -1258,7 +1275,7 @@ function updateGameLogic() {
         updateStartMenuRecords();
         const newRecordEl = document.getElementById('newRecordDisplay');
         if (newRecordEl) newRecordEl.style.display = newRecordThisRun ? 'block' : 'none';
-        document.getElementById('finalScoreScore').innerText = "SCORE: " + score;
+        document.getElementById('finalScoreScore').innerText = "SCORE: " + formatScore(score);
         document.getElementById('finalScoreBoss').innerText = "BOSS DEFEATED: " + bossDefeatedCount;
         updateFinalResultDetails();
         prepareScoreSubmit(survivalFrames);
@@ -1594,6 +1611,7 @@ function updateEntities() {
     const slowFactor = (pulseTimer > 0 ? 0.5 : 1.0)
         * ((currentEnvironment && currentEnvironment.type === 'slow') ? 0.6 : 1.0);
     const step = slowFactor * dtScale; // スロー効果込みの実時間ステップ
+    const bulletPressure = enemyBulletPressure(); // 一般敵の弾幕の濃さ（プレイヤーの強さ比例）
     enemies = enemies.filter(e => !e.dead);
     for (let i = bullets.length - 1; i >= 0; i--) {
         let b = bullets[i];
@@ -1821,9 +1839,11 @@ function updateEntities() {
             e.aimTimer -= step;
             if (e.aimTimer <= 0) {
                 const angle = Math.atan2(player.y - e.y, player.x - e.x);
-                enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(angle) * 5.2, vy: Math.sin(angle) * 5.2 });
+                // スナイパーは元々弾が速いので、弾速の上乗せは半分だけ効かせる
+                const bulletSpeed = 5.2 * (1 + (bulletPressure.speed - 1) * 0.5);
+                enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(angle) * bulletSpeed, vy: Math.sin(angle) * bulletSpeed });
                 createParticles(e.x, e.y, '#ffeb3b', 4);
-                e.aimTimer = Math.max(45, 95 - gameTimeDifficulty * 2);
+                e.aimTimer = Math.max(30, (95 - gameTimeDifficulty * 2) / bulletPressure.freq);
             }
         } else if (e.enemyType === 'guardian') {
             e.y += e.speed * 0.75 * step;
@@ -1842,10 +1862,11 @@ function updateEntities() {
             // 通常の敵
             e.y += e.speed * step;
             e.x += Math.sin(frameCount * 0.05 + e.offset) * e.sway * step;
-            const effectiveEnemyFireRate = Math.floor(e.fireRate / slowFactor);
+            const effectiveEnemyFireRate = Math.max(20, Math.floor(e.fireRate / slowFactor / bulletPressure.freq));
             if (everyFrames(effectiveEnemyFireRate) && e.y < canvas.height - 50) {
                 let angle = Math.atan2(player.y - e.y, player.x - e.x);
-                enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(angle) * 2, vy: Math.sin(angle) * 2 });
+                const bulletSpeed = 2 * bulletPressure.speed;
+                enemyBullets.push({ x: e.x, y: e.y, vx: Math.cos(angle) * bulletSpeed, vy: Math.sin(angle) * bulletSpeed });
             }
         }
 
@@ -2395,7 +2416,7 @@ function updateFinalResultDetails() {
         .map(type => `${bossNames[type] || type}: ${runStats.bossesByType[type]}`)
         .join(' / ') || '-';
     const rows = [
-        ['BEST SCORE', records.highScore],
+        ['BEST SCORE', formatScore(records.highScore)],
         ['SURVIVAL', formatRunTime(frameCount - runStartFrame)],
         ['LONGEST', formatRunTime(records.longestSurvivalFrames)],
         ['TOTAL BOSS', records.totalBossDefeated],
@@ -2702,7 +2723,7 @@ function setUiText(id, text) {
     if (el) el.innerText = text;
 }
 function updateUI() {
-    setUiText('scoreDisplay', `SCORE: ${score}`);
+    setUiText('scoreDisplay', `SCORE: ${formatScore(score)}`);
     setUiText('shardDisplay', `SHARDS: ◆${shards}`);
     setUiText('hpDisplay', `HP: ${Math.floor(player.hp)}/${player.maxHp}`);
 
@@ -2735,7 +2756,7 @@ function updateStartMenuRecords() {
     const el = document.getElementById('bestDisplay');
     if (!el) return;
     el.innerText = records.highScore > 0
-        ? `BEST: ${records.highScore} / LONGEST: ${formatRunTime(records.longestSurvivalFrames)} / TOTAL BOSS: ${records.totalBossDefeated}`
+        ? `BEST: ${formatScore(records.highScore)} / LONGEST: ${formatRunTime(records.longestSurvivalFrames)} / TOTAL BOSS: ${records.totalBossDefeated}`
         : '';
     updateBestSubmit();
 }
