@@ -583,6 +583,64 @@ let formationNoticeTimer = 0;
 let pendingEnvironment = null; // 環境イベントの予告中 {type, timer}
 const uiCache = {};            // updateUIのDOM書き換え間引き用
 
+// --- 軽量化用ヘルパー ---
+// splice()は後続要素の詰め直しで要素数に比例するコストがかかるため、
+// 削除はインプレース圧縮（順序維持）かswap-remove（順序不問）で行う。
+function compactInPlace(arr, keep) {
+    let w = 0;
+    for (let r = 0; r < arr.length; r++) {
+        if (keep(arr[r])) arr[w++] = arr[r];
+    }
+    arr.length = w;
+    return arr;
+}
+function swapRemove(arr, i) {
+    arr[i] = arr[arr.length - 1];
+    arr.pop();
+}
+// パーティクル総数上限（終盤の物量で描画・更新が際限なく重くなるのを防ぐ）。
+// テキストは別枠で数え、ダメージ数字の上限判定もカウンタで行う（全走査しない）。
+const PARTICLE_MAX = 400;
+const PARTICLE_TEXT_MAX = 24;
+let particleTextCount = 0;
+function pushParticle(particle) {
+    if (particle.isText) {
+        if (particleTextCount >= PARTICLE_TEXT_MAX) return false;
+        particleTextCount++;
+    } else if (particles.length - particleTextCount >= PARTICLE_MAX) {
+        return false;
+    }
+    particles.push(particle);
+    return true;
+}
+// シールド位置は描画と当たり判定2か所で使うため、フレーム内で1回だけ計算する
+let shieldPosCacheFrame = -1;
+let shieldPosCache = [];
+function shieldPositions() {
+    if (shieldPosCacheFrame === frameCount) return shieldPosCache;
+    shieldPosCacheFrame = frameCount;
+    shieldPosCache = [];
+    if (player.doctrine === 'shield') {
+        for (let i = 0; i < player.shieldCount; i++) {
+            const angle = (frameCount * 0.05) + (i * Math.PI * 2 / player.shieldCount);
+            shieldPosCache.push({
+                x: player.x + Math.cos(angle) * 30,
+                y: player.y + Math.sin(angle) * 30
+            });
+        }
+    }
+    return shieldPosCache;
+}
+// ボス参照のキャッシュ（毎フレームenemies.findしない）
+let cachedBoss = null;
+function currentBoss() {
+    if (cachedBoss && !cachedBoss.dead && enemies.includes(cachedBoss)) return cachedBoss;
+    cachedBoss = enemies.find(e => e.isBoss && !e.dead) || null;
+    return cachedBoss;
+}
+// ガーディアン一覧は当たり判定の冒頭で1回だけ作る（命中ごとの全走査をやめる）
+const frameGuardians = [];
+
 const enemyTypes = {
     normal: 'GUNNER',
     charger: 'CHARGER',
@@ -1044,7 +1102,7 @@ function handleTap(clientX, clientY, isKeyboard = false) {
             createParticles(e.x, e.y, '#fff', 30);
             
             for(let i=0; i<3; i++) {
-                particles.push({
+                pushParticle({
                     x: e.x + (Math.random()-0.5)*40, y: e.y + (Math.random()-0.5)*40,
                     vx: (Math.random()-0.5)*2, vy: (Math.random()-0.5)*2,
                     life: 1.0, size: 0, baseColor: '#fff', isText: true, text: 'SLASH!'
@@ -1166,7 +1224,7 @@ function resetGameData() {
     player.acquiredUpgrades = [];
     player.canRevive = true;
     player.invincibilityTimer = 0;
-    bullets = []; enemies = []; particles = []; xpGems = []; enemyBullets = [];
+    bullets = []; enemies = []; particles = []; particleTextCount = 0; xpGems = []; enemyBullets = []; cachedBoss = null;
     score = 0; shards = 0; frameCount = 0; runStartFrame = 0; gameTimeDifficulty = 0;
     curseLevel = 0; grazeBonus = 0; grazeCount = 0; lastDamageFrame = 0; runInterrupted = false;
     pendingLevelUps = 0; pendingBossRewards = 0; bossWarningPlayed = false;
@@ -1267,7 +1325,7 @@ function updateEnvironmentEvent() {
             });
         }
     } else if (currentEnvironment.type === 'nebula' && everyFrames(6)) {
-        particles.push({
+        pushParticle({
             x: Math.random() * canvas.width, y: Math.random() * canvas.height,
             vx: 0, vy: 0.4, life: 0.8, size: 2, baseColor: '#c77dff'
         });
@@ -1282,9 +1340,9 @@ function updateEnvironmentEvent() {
             triggerScreenShake(6, 10);
             triggerShockwave(m.x, m.y);
             createParticles(m.x, m.y, '#f80', 10);
-            meteors.splice(i, 1);
+            swapRemove(meteors, i);
         } else if (m.y > canvas.height + 20) {
-            meteors.splice(i, 1);
+            swapRemove(meteors, i);
         }
     }
 
@@ -1451,6 +1509,7 @@ function updateGameLogic() {
     if (pulseTimer > 0) pulseTimer -= dtScale;
 
     // --- ボス出現管理 ---
+    const storm = stormLevel(); // フレーム内で1回だけ計算して使い回す
     if (!isBossActive) {
         timeToNextBoss -= dtScale;
         if (timeToNextBoss <= 180 && timeToNextBoss > 0) { // 残り3秒で警告
@@ -1462,7 +1521,7 @@ function updateGameLogic() {
         if (timeToNextBoss <= 0) {
             spawnBoss();
             // STORM LEVEL 3以降はボス2体同時出現を混ぜる
-            if (!isTutorialMode && stormLevel() >= 3 && Math.random() < 0.35) {
+            if (!isTutorialMode && storm >= 3 && Math.random() < 0.35) {
                 spawnBoss({ additional: true, xOffset: Math.random() < 0.5 ? -55 : 55 });
                 formationNotice = 'DOUBLE BOSS!';
                 formationNoticeTimer = 60 * 2.5;
@@ -1470,7 +1529,7 @@ function updateGameLogic() {
         }
         // ボスがいない時だけ雑魚スポーン。
         // 出現間隔の下限はSTORM LEVEL・呪い・オーバードライブで段階的に下げる。
-        const spawnFloor = Math.max(7, 18 - (stormLevel() - 1) * 3 - curseLevel - Math.floor(overdriveMinutes() / 5));
+        const spawnFloor = Math.max(7, 18 - (storm - 1) * 3 - curseLevel - Math.floor(overdriveMinutes() / 5));
         const spawnRate = Math.max(spawnFloor, 60 - gameTimeDifficulty * 0.6);
         if (everyFrames(Math.floor(spawnRate))) {
             if (!isTutorialMode) spawnEnemy();
@@ -1478,7 +1537,7 @@ function updateGameLogic() {
         // 編隊出現（序盤25〜40秒ごと、フェーズが上がるほど頻繁に）
         if (!isTutorialMode && frameCount >= nextFormationFrame) {
             spawnFormation();
-            const baseGap = Math.max(12, 25 - (stormLevel() - 1) * 4);
+            const baseGap = Math.max(12, 25 - (storm - 1) * 4);
             nextFormationFrame = frameCount + 60 * (baseGap + Math.random() * 15);
         }
     }
@@ -1486,7 +1545,7 @@ function updateGameLogic() {
     if (formationNoticeTimer > 0) formationNoticeTimer -= dtScale;
     updateEntities();
     checkCollisions();
-    updateUI();
+    if (everyFrames(6)) updateUI(); // HUD文字列生成は6フレームに1回で十分
     if (gameState === 'playing' && !isBossActive && pendingLevelUps === 0 && pendingBossRewards > 0 && player.hp > 0) {
         showBossRewardMenu();
     }
@@ -1608,13 +1667,9 @@ function drawGame() {
     drawPlayer(player.x, player.y);
 
     if (player.doctrine === 'shield') {
-        const shieldCount = player.shieldCount;
-        for (let i = 0; i < shieldCount; i++) {
-            const angle = (frameCount * 0.05) + (i * Math.PI * 2 / shieldCount);
-            const sx = player.x + Math.cos(angle) * 30;
-            const sy = player.y + Math.sin(angle) * 30;
-            ctx.fillStyle = getColor('#0ff', 'player');
-            ctx.fillRect(sx - 4, sy - 4, 8, 8);
+        ctx.fillStyle = getColor('#0ff', 'player');
+        for (const sp of shieldPositions()) {
+            ctx.fillRect(sp.x - 4, sp.y - 4, 8, 8);
         }
     }
     // 残像はボス戦中は表示しない（視認性のため）
@@ -1781,7 +1836,7 @@ function drawGame() {
     });
 
     // ボスHPバー（フェーズ2の境界に目盛り）
-    const boss = enemies.find(e => e.isBoss && !e.dead);
+    const boss = currentBoss();
     if (boss && boss.maxHp > 0) {
         const barW = canvas.width - 40;
         const barX = 20, barY = 40;
@@ -1831,7 +1886,7 @@ function drawGame() {
         ctx.lineTo(s.x2, s.y2);
         ctx.stroke();
         s.life -= 0.05 * dtScale;
-        if (s.life <= 0) slashes.splice(i, 1);
+        if (s.life <= 0) swapRemove(slashes, i);
     }
 
     // --- Quick Tap (QTE) UIの描画 ---
@@ -1854,18 +1909,33 @@ function drawGame() {
     });
 
     // --- ボス戦時のビネットエフェクト ---
-    if (isBossActive) {
-        const vignetteStrength = 0.4 + Math.sin(frameCount * 0.03) * 0.3; // 0.1 to 0.7
-        const gradient = ctx.createRadialGradient(
-            canvas.width / 2, canvas.height / 2, canvas.width / 3, // inner circle
-            canvas.width / 2, canvas.height / 2, canvas.width / 1.2  // outer circle
+    if (isBossActive) drawVignette();
+}
+
+// ビネットは強さを0.05刻みに量子化し、オフスクリーン画像を使い回す
+// （毎フレームのグラデーション生成＋全画面塗りを避ける）
+const vignetteCache = new Map();
+function drawVignette() {
+    const strength = Math.round((0.4 + Math.sin(frameCount * 0.03) * 0.3) * 20) / 20; // 0.1 to 0.7
+    const key = canvas.width + 'x' + canvas.height + ':' + strength;
+    let img = vignetteCache.get(key);
+    if (!img) {
+        img = document.createElement('canvas');
+        img.width = canvas.width;
+        img.height = canvas.height;
+        const g = img.getContext('2d');
+        const gradient = g.createRadialGradient(
+            canvas.width / 2, canvas.height / 2, canvas.width / 3,
+            canvas.width / 2, canvas.height / 2, canvas.width / 1.2
         );
         gradient.addColorStop(0, 'rgba(0, 0, 0, 0)');
-        gradient.addColorStop(1, `rgba(0, 0, 0, ${vignetteStrength})`);
-        
-        ctx.fillStyle = gradient;
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        gradient.addColorStop(1, `rgba(0, 0, 0, ${strength})`);
+        g.fillStyle = gradient;
+        g.fillRect(0, 0, canvas.width, canvas.height);
+        if (vignetteCache.size >= 32) vignetteCache.clear();
+        vignetteCache.set(key, img);
     }
+    ctx.drawImage(img, 0, 0);
 }
 
 function updateEntities() {
@@ -1873,7 +1943,8 @@ function updateEntities() {
         * ((currentEnvironment && currentEnvironment.type === 'slow') ? 0.6 : 1.0);
     const step = slowFactor * dtScale; // スロー効果込みの実時間ステップ
     const bulletPressure = enemyBulletPressure(); // 一般敵の弾幕の濃さ（プレイヤーの強さ比例）
-    enemies = enemies.filter(e => !e.dead);
+    compactInPlace(enemies, e => !e.dead);
+    const enemyFireFloor = Math.max(9, 20 - (stormLevel() - 1) * 3 - curseLevel); // 敵ごとに再計算しない
     for (let i = bullets.length - 1; i >= 0; i--) {
         let b = bullets[i];
         
@@ -1898,7 +1969,7 @@ function updateEntities() {
             }
         }
 
-        if (b.y < -50 || b.x < -50 || b.x > canvas.width + 50 || b.y > canvas.height + 50) bullets.splice(i, 1);
+        if (b.y < -50 || b.x < -50 || b.x > canvas.width + 50 || b.y > canvas.height + 50) swapRemove(bullets, i);
     }
     for (let i = enemyBullets.length - 1; i >= 0; i--) {
         let b = enemyBullets[i];
@@ -1916,7 +1987,7 @@ function updateEntities() {
             b.vy = Math.sin(next) * speed;
         }
         b.x += b.vx * step; b.y += b.vy * step;
-        if (b.y > canvas.height + 10 || b.x < -10 || b.x > canvas.width + 10) enemyBullets.splice(i, 1);
+        if (b.y > canvas.height + 10 || b.x < -10 || b.x > canvas.width + 10) swapRemove(enemyBullets, i);
     }
 
     if (pulseTimer > 0 && player.stasisPulse && everyFrames(30)) {
@@ -1937,7 +2008,7 @@ function updateEntities() {
                 triggerScreenShake(12, 30);
                 triggerShockwave(e.x, e.y);
                 playSe('bossWarning');
-                particles.push({
+                pushParticle({
                     x: e.x, y: e.y - 30, vx: 0, vy: -0.6, life: 1.6, size: 0,
                     baseColor: '#f00', isText: true, text: 'PHASE 2!', textColor: '#f00', fontSize: 16
                 });
@@ -1951,7 +2022,7 @@ function updateEntities() {
             if (everyFrames(4)) { // 頻度を調整
                 const angle = Math.random() * Math.PI * 2;
                 const radius = Math.max(e.w, e.h) / 1.5; // オーラの広がりを調整
-                particles.push({
+                pushParticle({
                     x: e.x + Math.cos(angle) * radius * (0.5 + Math.random() * 0.5), 
                     y: e.y + Math.sin(angle) * radius * (0.5 + Math.random() * 0.5), 
                     vx: (Math.random() - 0.5) * 0.5, // 動きは控えめに
@@ -2139,7 +2210,7 @@ function updateEntities() {
             if (e.jamTimer <= 0) {
                 // 周囲の自弾を消す（火力で押し切れない圧力）
                 let erased = 0;
-                bullets = bullets.filter(b => {
+                compactInPlace(bullets, b => {
                     const dx = b.x - e.x, dy = b.y - e.y;
                     if (dx * dx + dy * dy < 55 * 55) { erased++; return false; }
                     return true;
@@ -2167,8 +2238,7 @@ function updateEntities() {
             // 通常の敵
             e.y += e.speed * step;
             e.x += Math.sin(frameCount * 0.05 + e.offset) * e.sway * step;
-            const fireFloor = Math.max(9, 20 - (stormLevel() - 1) * 3 - curseLevel);
-            const effectiveEnemyFireRate = Math.max(fireFloor, Math.floor(e.fireRate / slowFactor / bulletPressure.freq));
+            const effectiveEnemyFireRate = Math.max(enemyFireFloor, Math.floor(e.fireRate / slowFactor / bulletPressure.freq));
             if (everyFrames(effectiveEnemyFireRate) && e.y < canvas.height - 50) {
                 let angle = Math.atan2(player.y - e.y, player.x - e.x);
                 const bulletSpeed = 2 * bulletPressure.speed;
@@ -2176,31 +2246,39 @@ function updateEntities() {
             }
         }
 
-        if (e.y > canvas.height + 50) enemies.splice(i, 1);
+        if (e.y > canvas.height + 50) swapRemove(enemies, i);
     }
 
     for (let i = xpGems.length - 1; i >= 0; i--) {
         let g = xpGems[i]; g.y += 1 * step;
         let dx = player.x - g.x, dy = player.y - g.y;
-        if (Math.sqrt(dx*dx + dy*dy) < 50) {
+        if (dx*dx + dy*dy < 50 * 50) {
             const magnetFactor = 1 - Math.pow(1 - 0.15, step);
             g.x += dx * magnetFactor; g.y += dy * magnetFactor;
         }
-        if (g.y > canvas.height) xpGems.splice(i, 1);
+        if (g.y > canvas.height) swapRemove(xpGems, i);
     }
     for (let i = particles.length - 1; i >= 0; i--) {
         let p = particles[i]; p.x += p.vx * dtScale; p.y += p.vy * dtScale; p.life -= 0.05 * dtScale;
-        if (p.life <= 0) particles.splice(i, 1);
+        if (p.life <= 0) {
+            if (p.isText) particleTextCount--;
+            swapRemove(particles, i);
+        }
     }
 }
 
 function checkCollisions() {
+    frameGuardians.length = 0;
+    for (const e of enemies) {
+        if (!e.dead && e.enemyType === 'guardian') frameGuardians.push(e);
+    }
     for (let i = bullets.length - 1; i >= 0; i--) {
         const b = bullets[i];
+        if (b.dead) continue;
         for (let j = enemies.length - 1; j >= 0; j--) {
             const e = enemies[j];
             if (e.dead) continue;
-            if (!b.dead && rectIntersect(b.x, b.y, b.size, e.x, e.y, e.w, e.h)) {
+            if (rectIntersect(b.x, b.y, b.size, e.x, e.y, e.w, e.h)) {
                 let finalDamage = player.damage * (b.isExplosive ? 3.0 : 1.0); // 爆発弾は直撃ダメージ3倍
                 let isCritical = false;
                 let effectiveCritChance = player.critChance;
@@ -2245,7 +2323,7 @@ function checkCollisions() {
                         if (otherE.dead) continue;
                         const dx = otherE.x - b.x;
                         const dy = otherE.y - b.y;
-                        if (Math.sqrt(dx*dx + dy*dy) < 60) { // 範囲を40から60へ拡大
+                        if (dx*dx + dy*dy < 60 * 60) { // 範囲を40から60へ拡大
                             let aoeDamage = player.damage * 1.5;
                             let aoeCrit = false;
                             if (player.critExplosion && Math.random() < effectiveCritChance) {
@@ -2262,10 +2340,11 @@ function checkCollisions() {
 
                 if (b.pierce <= 0) b.dead = true; else b.pierce--;
                 if (e.hp <= 0) killEnemy(e);
+                if (b.dead) break; // 死んだ弾は残りの敵を判定しない
             }
         }
     }
-    bullets = bullets.filter(b => !b.dead);
+    compactInPlace(bullets, b => !b.dead);
 
     let hit = false;
     for (let j = enemies.length - 1; j >= 0; j--) {
@@ -2274,12 +2353,8 @@ function checkCollisions() {
         if (rectIntersect(player.x, player.y, 4, e.x, e.y, e.w, e.h)) hit = true;
 
         if (player.doctrine === 'shield') {
-            const shieldCount = player.shieldCount;
-            for (let i = 0; i < shieldCount; i++) {
-                const angle = (frameCount * 0.05) + (i * Math.PI * 2 / shieldCount);
-                const sx = player.x + Math.cos(angle) * 30;
-                const sy = player.y + Math.sin(angle) * 30;
-                if (rectIntersect(sx, sy, 8, e.x, e.y, e.w, e.h)) {
+            for (const sp of shieldPositions()) {
+                if (rectIntersect(sp.x, sp.y, 8, e.x, e.y, e.w, e.h)) {
                     e.hp -= player.damage * 0.1 * dtScale;
                     if (e.hp <= 0) killEnemy(e);
                 }
@@ -2291,7 +2366,8 @@ function checkCollisions() {
             const core = e.timingCore;
             const dx = player.x - core.x;
             const dy = player.y - core.y;
-            if (Math.sqrt(dx*dx + dy*dy) < player.w/2 + core.radius) {
+            const coreRange = player.w/2 + core.radius;
+            if (dx*dx + dy*dy < coreRange * coreRange) {
                 // 成功！
                 e.hp -= 500 * (bossDefeatedCount + 1);
                 addDamageText(e, 500 * (bossDefeatedCount + 1), true);
@@ -2330,7 +2406,7 @@ function checkCollisions() {
                 grazeCount++;
                 grazeBonus = Math.min(1, grazeBonus + 0.02);
                 if (grazeCount % 10 === 0) {
-                    particles.push({ x: player.x, y: player.y - 14, vx: 0, vy: -0.8,
+                    pushParticle({ x: player.x, y: player.y - 14, vx: 0, vy: -0.8,
                         life: 0.9, size: 0, baseColor: '#0ff', isText: true,
                         text: 'GRAZE x' + currentScoreMultiplier().toFixed(2), textColor: '#0ff', fontSize: 10 });
                 }
@@ -2338,35 +2414,30 @@ function checkCollisions() {
         }
         if (rectIntersect(player.x, player.y, 4, b.x, b.y, 4, 4)) {
             hit = true;
-            enemyBullets.splice(j, 1);
+            swapRemove(enemyBullets, j);
             continue;
         }
 
         if (player.doctrine === 'shield') {
-            const shieldCount = player.shieldCount;
-            let shielded = false;
-            for (let i = 0; i < shieldCount; i++) {
-                const angle = (frameCount * 0.05) + (i * Math.PI * 2 / shieldCount);
-                const sx = player.x + Math.cos(angle) * 30;
-                const sy = player.y + Math.sin(angle) * 30;
-                if (rectIntersect(sx, sy, 8, b.x, b.y, 4, 4)) {
-                    enemyBullets.splice(j, 1);
-                    createParticles(sx, sy, '#fff', 2);
-                    shielded = true;
+            for (const sp of shieldPositions()) {
+                if (rectIntersect(sp.x, sp.y, 8, b.x, b.y, 4, 4)) {
+                    swapRemove(enemyBullets, j);
+                    createParticles(sp.x, sp.y, '#fff', 2);
                     break;
                 }
             }
-            if (shielded) continue;
         }
     }
 
     if (hit) applyPlayerDamage(isBossActive ? 15 : 5); // ボス戦中は被ダメUP
 
-    xpGems.forEach((g, i) => {
+    for (let i = xpGems.length - 1; i >= 0; i--) {
+        const g = xpGems[i];
         if (rectIntersect(player.x, player.y, 20, g.x, g.y, 4, 4)) {
-            addXp(g.val); xpGems.splice(i, 1);
+            swapRemove(xpGems, i);
+            addXp(g.val);
         }
-    });
+    }
 }
 
 // 中心座標での当たり判定に修正
@@ -2376,8 +2447,8 @@ function rectIntersect(x1, y1, s1, x2, y2, w2, h2) {
 }
 
 function addDamageText(e, amount, isCritical) {
-    if (particles.filter(p => p.isText).length > 14) return;
-    particles.push({
+    if (particleTextCount > 14) return;
+    pushParticle({
         x: e.x + (Math.random() - 0.5) * 30, y: e.y - e.h / 2 - 4,
         vx: 0, vy: -0.7, life: 1.0, size: 0, baseColor: '#fff',
         isText: true, text: String(Math.round(amount)),
@@ -2399,12 +2470,13 @@ function applyPlayerDamage(amount) {
 }
 
 function isProtectedByGuardian(target) {
-    return enemies.some(e => {
-        if (e.dead || e.enemyType !== 'guardian') return false;
+    for (const e of frameGuardians) {
+        if (e.dead) continue;
         const dx = target.x - e.x;
         const dy = target.y - e.y;
-        return Math.sqrt(dx * dx + dy * dy) < 42;
-    });
+        if (dx * dx + dy * dy < 42 * 42) return true;
+    }
+    return false;
 }
 
 function spawnPlayerBullets() {
@@ -2599,7 +2671,7 @@ function spawnEnemy(overrides = {}) {
             : 1 + Math.random() + Math.min(1.5, gameTimeDifficulty * 0.01),
         sway: overrides.sway !== undefined ? overrides.sway : Math.random() * 2,
         offset: Math.random() * 100,
-        fireRate: Math.max(Math.max(24, 45 - (stormLevel() - 1) * 5 - curseLevel * 2), 120 - gameTimeDifficulty),
+        fireRate: Math.max(Math.max(24, 45 - (storm - 1) * 5 - curseLevel * 2), 120 - gameTimeDifficulty),
         baseColor: baseColor,
         enemyType: isRare ? 'rare' : enemyType,
         isCharger: isCharger,
@@ -2658,7 +2730,7 @@ function killEnemy(e) {
             player.doctrineKillCount = 0;
             healPlayer((player.maxHp - player.hp) / 2);
             createParticles(player.x, player.y, '#0f0', 15);
-            particles.push({
+            pushParticle({
                 x: player.x, y: player.y - 20,
                 vx: 0, vy: -1,
                 life: 1.0, size: 0, baseColor: '#0f0', isText: true, text: 'HEAL!'
@@ -2682,8 +2754,12 @@ function killEnemy(e) {
         saveGameData();
         playSe('bossDown');
         if (!isTutorialMode) pendingBossRewards++;
-        // 大量のXP
-        for(let i=0; i<20; i++) xpGems.push({x: e.x+(Math.random()-0.5)*e.w, y: e.y+(Math.random()-0.5)*e.h, val: 50});
+        // 大量のXP（ご褒美ドロップは画面中央に出す。画面端で倒すと取れないため）
+        for(let i=0; i<20; i++) xpGems.push({
+            x: canvas.width / 2 + (Math.random() - 0.5) * 40,
+            y: canvas.height / 2 + (Math.random() - 0.5) * 40,
+            val: 50
+        });
         // ボススコアは線形化（旧: 撃破数の二乗で長さ競争になっていた）。
         // 倍率（ノーダメージ／グレイズ／呪い）が腕前側の差になる。
         addScore(8000 + 2000 * (bossDefeatedCount - 1), true);
@@ -2719,8 +2795,11 @@ function killEnemy(e) {
 }
 
 function createParticles(x, y, color, count) {
+    const room = PARTICLE_MAX - (particles.length - particleTextCount);
+    if (room <= 0) return;
+    count = Math.min(count, room);
     for(let i=0; i<count; i++) {
-        particles.push({
+        pushParticle({
             x: x, y: y, vx: (Math.random() - 0.5) * 5, vy: (Math.random() - 0.5) * 5,
             life: 1.0, size: Math.random() * 3 + 1, baseColor: color
         });
@@ -3059,7 +3138,7 @@ function drawShockwaves() {
         sw.radius += 4 * dtScale;
         sw.alpha -= 0.025 * dtScale;
         if (sw.alpha <= 0) {
-            shockwaves.splice(i, 1);
+            swapRemove(shockwaves, i);
         } else {
             ctx.beginPath();
             ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
