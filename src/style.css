@@ -198,7 +198,7 @@
         .ranking-row:last-child { border-bottom: 0; }
         .ranking-rank { width: 28px; color: #ffeb3b; flex-shrink: 0; }
         .ranking-name { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .ranking-score { text-align: right; flex-shrink: 0; }
+        .ranking-score { text-align: right; flex-shrink: 0; font-variant-numeric: tabular-nums; }
         .score-submit { width: 82%; max-width: 360px; text-align: center; margin-bottom: 12px; }
         #nicknameInput, #bestNicknameInput {
             background: #111; color: #fff; border: 1px solid #555; padding: 8px;
