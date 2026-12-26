@@ -1859,7 +1859,10 @@ function drawGame() {
     }
 
     ctx.fillStyle = getColor('#0f0', 'xp');
-    xpGems.forEach(g => ctx.fillRect(g.x - 2, g.y - 2, 4, 4));
+    xpGems.forEach(g => {
+        const gemSize = g.size || 4;
+        ctx.fillRect(g.x - gemSize / 2, g.y - gemSize / 2, gemSize, gemSize);
+    });
 
     particles.forEach(p => {
         ctx.globalAlpha = p.life;
@@ -2433,7 +2436,8 @@ function checkCollisions() {
 
     for (let i = xpGems.length - 1; i >= 0; i--) {
         const g = xpGems[i];
-        if (rectIntersect(player.x, player.y, 20, g.x, g.y, 4, 4)) {
+        const gemSize = g.size || 4;
+        if (rectIntersect(player.x, player.y, 20, g.x, g.y, gemSize, gemSize)) {
             swapRemove(xpGems, i);
             addXp(g.val);
         }
@@ -2549,6 +2553,13 @@ function spawnBoss(options = {}) {
         * Math.min(12, Math.exp(overdriveMinutes() * 0.05)) * (1 + curseLevel * 0.08);
     const sizeMultiplier = 1 + (bossDefeatedCount * 0.1) + (powerLevel / 10); // 15から10へ
     const attackMultiplier = 1 + (bossDefeatedCount * 0.2) + (powerLevel / 7); // 10から7へ
+    // XP報酬もボスの強さに合わせる。hpMultiplierには撃破数・プレイヤーパワー・
+    // オーバードライブ・呪いが入っている。比例させるとレベルアップでさらに
+    // ボスが強くなる循環が強すぎるため、平方根で逓減させつつボス番号でも伸ばす。
+    // 初回は従来どおり合計1000XP前後。
+    const xpReward = Math.round(1000
+        * Math.sqrt(Math.max(1, hpMultiplier / 2))
+        * (1 + bossIndex * 0.08));
 
     enemies.push({
         x: canvas.width / 2 + (options.xOffset || 0), y: -50,
@@ -2562,6 +2573,7 @@ function spawnBoss(options = {}) {
         isBoss: true,
         bossType: bossInfo.id,
         bossName: bossInfo.name,
+        xpReward: xpReward,
 
        timingCore: {
             state: 'inactive', // 'inactive', 'charging', 'active', 'cooldown'
@@ -2755,10 +2767,19 @@ function killEnemy(e) {
         playSe('bossDown');
         if (!isTutorialMode) pendingBossRewards++;
         // 大量のXP（ご褒美ドロップは画面中央に出す。画面端で倒すと取れないため）
-        for(let i=0; i<20; i++) xpGems.push({
-            x: canvas.width / 2 + (Math.random() - 0.5) * 40,
-            y: canvas.height / 2 + (Math.random() - 0.5) * 40,
-            val: 50
+        // 合計XPは出現時に決めたボスの強さ比例。個数は最大40個までに抑え、
+        // それ以上は1個あたりの価値と大きさで伸ばして終盤に重くならないようにする。
+        const totalXp = e.xpReward
+            || Math.max(1000, Math.round(1000 * Math.sqrt((e.maxHp || 3000) / 3000)));
+        const rewardTier = Math.max(0, Math.floor(Math.log2(totalXp / 1000)));
+        const gemCount = Math.min(40, 20 + rewardTier * 2);
+        const gemSize = Math.min(8, 4 + rewardTier);
+        const gemSpread = 40 + Math.min(20, rewardTier * 2);
+        for (let i = 0; i < gemCount; i++) xpGems.push({
+            x: canvas.width / 2 + (Math.random() - 0.5) * gemSpread,
+            y: canvas.height / 2 + (Math.random() - 0.5) * gemSpread,
+            val: totalXp / gemCount,
+            size: gemSize
         });
         // ボススコアは線形化（旧: 撃破数の二乗で長さ競争になっていた）。
         // 倍率（ノーダメージ／グレイズ／呪い）が腕前側の差になる。
