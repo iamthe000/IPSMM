@@ -42,6 +42,22 @@
         <h1>INFINITY PIXEL STORM<br>:MONOCHROME MENACE</h1>
         <p style="color:#aaa; font-size:11px; margin:0 0 8px;">DRAG TO MOVE / AUTO FIRE<br>WATCH OUT FOR CHARGERS!</p>
         <p id="bestDisplay" style="color:#ffeb3b; font-size:11px; margin:0 0 8px;"></p>
+        <div class="menu-row mode-row">
+            <button type="button" class="mode-button" id="modeNormalButton" onclick="setRunMode('normal')">通常モード</button>
+            <button type="button" class="mode-button" id="modeTimeAttackButton" onclick="setRunMode('timeAttack')">10分タイムアタック</button>
+        </div>
+        <button class="menu-button" id="continueButton" onclick="continueRun()" style="display:none; background:#ffeb3b;">続きから</button>
+        <button class="menu-button" id="startButton" onclick="startGame()">START MISSION</button>
+        <div class="menu-row home-links">
+            <button type="button" class="home-link-button" onclick="openRankingMenu()">ランキングを見る</button>
+            <button type="button" class="home-link-button" onclick="openSettingsMenu()">設定</button>
+            <button type="button" class="home-link-button" onclick="location.href='tutorial.html'">TUTORIAL</button>
+            <button type="button" class="home-link-button" onclick="location.href='credit.html'">CREDIT</button>
+        </div>
+    </div>
+
+    <div id="rankingMenu" class="home-panel" style="display:none;">
+        <h1>ランキング</h1>
         <div id="bestSubmit" class="score-submit" style="display:none;">
             <div id="bestSubmitLabel" style="color:#ffeb3b; font-size:12px; margin-bottom:6px;">自己ベストをランキングに送信</div>
             <div id="bestSubmitForm">
@@ -60,6 +76,12 @@
             <div id="rankingList" class="ranking-list">読み込み中…</div>
             <div id="rankingGap" class="ranking-gap"></div>
         </div>
+        <p id="rankingUnavailable" style="display:none; color:#aaa; font-size:12px;">ランキングに接続できませんでした</p>
+        <button class="menu-button" onclick="closeHomePanels()">ホームに戻る</button>
+    </div>
+
+    <div id="settingsMenu" class="home-panel" style="display:none;">
+        <h1>設定</h1>
         <div class="menu-row">
             <label for="bgmSelect" style="color: #aaa; font-size: 12px; margin-right: 10px;">BGM:</label>
             <select id="bgmSelect" style="background: #333; color: white; border: 1px solid #555; padding: 5px;">
@@ -91,16 +113,8 @@
                     <option value="0">OFF</option><option value="0.5">LOW</option><option value="1" selected>FULL</option>
                 </select></label>
         </div>
-        <div class="menu-row mode-row">
-            <button type="button" class="mode-button" id="modeNormalButton" onclick="setRunMode('normal')">通常モード</button>
-            <button type="button" class="mode-button" id="modeTimeAttackButton" onclick="setRunMode('timeAttack')">10分タイムアタック</button>
-        </div>
-        <button class="menu-button" id="continueButton" onclick="continueRun()" style="display:none; background:#ffeb3b;">続きから</button>
-        <button class="menu-button" onclick="startGame()">START MISSION</button>
-        <button class="menu-button" onclick="location.href='tutorial.html'">TUTORIAL</button>
-        <button class="menu-button" onclick="location.href='credit.html'">CREDIT</button>
+        <button class="menu-button" onclick="closeHomePanels()">ホームに戻る</button>
     </div>
-
 
     <div id="upgradeMenu">
         <h2 id="upgradeTitle">LEVEL UP!</h2>

@@ -279,20 +279,42 @@ function hideRankings() {
     if (form) form.style.display = 'none';
     const bestForm = document.getElementById('bestSubmit');
     if (bestForm) bestForm.style.display = 'none';
+    const unavailable = document.getElementById('rankingUnavailable');
+    if (unavailable) unavailable.style.display = 'block';
+}
+// ホームの別画面（ランキング／設定）の開閉。
+// ホーム自体は開始ボタンまでスクロールなしで届く構成にし、
+// ランキングと設定はここから開く。
+function openRankingMenu() {
+    document.getElementById('rankingMenu').style.display = 'flex';
+    document.getElementById('settingsMenu').style.display = 'none';
+    updateBestSubmit();
+    renderRankings();
+}
+function openSettingsMenu() {
+    document.getElementById('settingsMenu').style.display = 'flex';
+    document.getElementById('rankingMenu').style.display = 'none';
+}
+function closeHomePanels() {
+    document.getElementById('rankingMenu').style.display = 'none';
+    document.getElementById('settingsMenu').style.display = 'none';
 }
 function initRanking() {
     try {
-        if (typeof firebase === 'undefined' || !firebase.initializeApp || !firebase.database) return;
+        if (typeof firebase === 'undefined' || !firebase.initializeApp || !firebase.database) { hideRankings(); return; }
         if (!firebase.apps || firebase.apps.length === 0) firebase.initializeApp(FIREBASE_CONFIG);
         scoresRef = firebase.database().ref('scores');
     } catch (e) {
         scoresRef = null;
+        hideRankings();
         return;
     }
     ['rankingBox', 'gameOverRankingBox'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.style.display = 'block';
     });
+    const unavailable = document.getElementById('rankingUnavailable');
+    if (unavailable) unavailable.style.display = 'none';
     // 上位50件を取って、妥当なものだけスコア順に並べ直す
     const onScores = snapshot => {
         const entries = [];
@@ -1088,6 +1110,7 @@ window.addEventListener('blur', () => {
 });
 
 function startGame(tutorial = false) {
+    closeHomePanels();
     document.getElementById('startMenu').style.display = 'none';
     clearRunSave();
     resetGameData();
@@ -3187,6 +3210,7 @@ function updateContinueButton() {
 function continueRun() {
     const data = loadRunSave();
     if (!data) { updateContinueButton(); return; }
+    closeHomePanels();
     document.getElementById('startMenu').style.display = 'none';
     resetGameData();
     runMode = data.runMode === 'timeAttack' ? 'timeAttack' : 'normal';
@@ -3235,6 +3259,7 @@ function continueRun() {
 function suspendRunToHome() {
     saveRunState();
     document.getElementById('pauseMenu').style.display = 'none';
+    closeHomePanels();
     document.getElementById('startMenu').style.display = 'flex';
     bgm.pause();
     gameState = 'start';
